@@ -1,0 +1,1534 @@
+#!/usr/bin/env bash
+# claude-mv — move (or copy) a project folder and carry Claude Code's per-path
+# state with it: transcripts, memory, ~/.claude.json project settings, prompt
+# history, stale session records, project .mcp.json/settings, git worktree links
+# and Herdr pane folders.
+#
+# Default is a DRY RUN (changes nothing). See --help.
+# Works with macOS /bin/bash 3.2 and /usr/bin/python3 3.9.
+
+set -o pipefail
+
+PROG=claude-mv
+PY=/usr/bin/python3
+SELF=$(realpath "$0" 2>/dev/null || echo "$0")
+VERSION=$(cat "$(dirname "$SELF")/VERSION" 2>/dev/null || echo unknown)
+LSREGISTER=${CLAUDE_MV_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}
+
+CLAUDE_HOME=${CLAUDE_HOME:-$HOME/.claude}
+CLAUDE_JSON=${CLAUDE_JSON:-$HOME/.claude.json}
+HERDR_HOME=${HERDR_HOME:-$HOME/.config/herdr}
+CLAUDE_MV_BACKUPS=${CLAUDE_MV_BACKUPS:-$HOME/.claude-mv-backups}
+HISTORY="$CLAUDE_HOME/history.jsonl"
+HERDR_SESSION="$HERDR_HOME/session.json"
+
+# Exit codes
+E_OK=0; E_ERR=1; E_NOOP=2; E_BUSY=3; E_ROLLEDBACK=4; E_CANCEL=5; E_RBFAIL=6
+
+usage() {
+  cat <<EOF
+Usage: $PROG [options] <old-folder> <new-folder>
+       $PROG [options] --copy <folder> <new-folder>
+       $PROG [options] --already-moved [<old-folder>] <new-folder>
+
+Move a project folder and move Claude Code's per-path state with it:
+  - $CLAUDE_HOME/projects/<encoded-path>/ (transcripts, subagents, tool-results,
+    *.meta.json, memory) for the folder and all its subfolders/worktrees
+  - "projects" keys in $CLAUDE_JSON
+  - "project" paths in $CLAUDE_HOME/history.jsonl
+  - stale $CLAUDE_HOME/sessions/*.json records (only if their process is dead)
+  - .mcp.json, .claude/settings.json, .claude/settings.local.json in the folder
+    and in its git worktrees
+  - git worktree links, Herdr pane folders ($HERDR_HOME/session.json, only
+    while the Herdr server is not running), Xcode DerivedData/LaunchServices
+
+Default is a DRY RUN: nothing is changed, the full plan is printed with counts.
+With --apply a backup tar.gz is written first, and if anything fails (or you
+press Ctrl-C) every change is rolled back automatically.
+
+Destination (like GNU mv):
+  $PROG ~/code/proj ~/work/proj2   new does not exist: rename -> ~/work/proj2
+  $PROG ~/code/proj ~/contrib/     existing dir + trailing slash: move INTO it
+                                     -> ~/contrib/proj (no question)
+  $PROG ~/code/proj ~/contrib      existing dir, no trailing slash: also INTO it
+                                     -> ~/contrib/proj, but asks first [y/N]
+                                     (add the trailing slash or -y to skip)
+  A new path that exists but is a file or a symlink (even to a dir) is refused.
+
+Options:
+  --apply           actually do it
+  --copy            copy the folder and duplicate its Claude state for the copy;
+                    the original folder and its state stay untouched
+  --already-moved   the folder was already moved by hand: only fix Claude state.
+                    <new> must exist and <old> must not. With only <new>, <old>
+                    is detected from recorded state (same folder name, path no
+                    longer exists); if that is ambiguous the candidates are listed
+  --symlink         leave a symlink old -> new after moving
+  -y, --yes         don't ask when <new-folder> is an existing dir without slash
+  --json            machine-readable report on stdout (human log goes to stderr)
+  --encode <path>   print the ~/.claude/projects folder name Claude Code uses
+                    for <path> (absolute path, as recorded) and exit
+  --version         print version
+  -h, --help        show this help
+
+Exit codes:
+  0  ok (or dry run ok)
+  1  error / refused (bad arguments, checks or preflight failed)
+  2  nothing to do
+  3  Claude sessions are running inside the folder (quit them first)
+  4  something failed during --apply and everything was rolled back
+  5  cancelled by the user (answered no, or Ctrl-C before anything changed)
+  6  rollback itself failed: follow the printed manual UNDO steps
+
+Environment overrides (defaults shown):
+  CLAUDE_HOME=$CLAUDE_HOME
+  CLAUDE_JSON=$CLAUDE_JSON
+  HERDR_HOME=$HERDR_HOME
+  CLAUDE_MV_BACKUPS=$CLAUDE_MV_BACKUPS
+  CLAUDE_MV_HERDR_RUNNING=0|1   force Herdr-server detection (testing)
+EOF
+}
+
+# ------------------------------------------------------------------ output
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+hdr()  { printf '\n== %s\n' "$*"; }
+
+# Herdr progress label on our own terminal. Silent, best-effort, never fails.
+CUR_STEP=checks
+lbl() {
+  [[ -n ${HC_TERMINAL_ID:-} ]] || return 0
+  command -v hc >/dev/null 2>&1 || return 0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 2 hc label "$HC_TERMINAL_ID" "claude-mv=$*" >/dev/null 2>&1 </dev/null
+  else
+    ( hc label "$HC_TERMINAL_ID" "claude-mv=$*" >/dev/null 2>&1 </dev/null & )
+  fi
+  return 0
+}
+stage() { CUR_STEP=$2; lbl "$1 $2"; }
+
+# ------------------------------------------------------------------ args
+APPLY=0; SYMLINK=0; YES=0; JSON=0; MODE=move; ENCODE=""
+ARGS=()
+usage_err() { printf '%s: error: %s (see --help)\n' "$PROG" "$*" >&2; exit $E_ERR; }
+while (($#)); do
+  case $1 in
+    --apply) APPLY=1 ;;
+    --symlink) SYMLINK=1 ;;
+    -y|--yes) YES=1 ;;
+    --json) JSON=1 ;;
+    --copy) [[ $MODE == move ]] || usage_err "--copy and --already-moved exclude each other"; MODE=copy ;;
+    --already-moved) [[ $MODE == move ]] || usage_err "--copy and --already-moved exclude each other"; MODE=already ;;
+    --version) echo "$PROG $VERSION"; exit 0 ;;
+    --encode) [[ $# -ge 2 ]] || usage_err "--encode needs a path"; ENCODE=$2; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; ARGS+=("$@"); break ;;
+    -*) usage_err "unknown option: $1" ;;
+    *) ARGS+=("$1") ;;
+  esac
+  shift
+done
+if [[ -n $ENCODE ]]; then
+  [[ -x $PY ]] || { echo "$PROG: error: $PY not found" >&2; exit $E_ERR; }
+  "$PY" -I -c 'import re,sys
+p=sys.argv[1]; e=re.sub(r"[^A-Za-z0-9]","-",p)
+if len(e)>200:
+    b=p.encode("utf-16-le"); h=0
+    for i in range(0,len(b),2): h=(h*31+(b[i]|(b[i+1]<<8)))&0xffffffff
+    h=abs(h-(1<<32) if h>=(1<<31) else h); d="0123456789abcdefghijklmnopqrstuvwxyz"; s=""
+    while True:
+        h,r=divmod(h,36); s=d[r]+s
+        if h==0: break
+    e=e[:200]+"-"+s
+print(e)' "$ENCODE"
+  exit 0
+fi
+if [[ $MODE == already ]]; then
+  ((${#ARGS[@]} == 1 || ${#ARGS[@]} == 2)) || usage_err "--already-moved takes [<old>] <new>"
+else
+  ((${#ARGS[@]} == 2)) || usage_err "expected <old-folder> <new-folder>"
+fi
+[[ $MODE == copy && $SYMLINK == 1 ]] && usage_err "--symlink makes no sense with --copy"
+[[ $MODE == already && $SYMLINK == 1 ]] && usage_err "--symlink is not supported with --already-moved"
+[[ -x $PY ]] || { echo "$PROG: error: $PY not found" >&2; exit $E_ERR; }
+
+# --json: the report goes to the original stdout (fd 3), everything else to stderr.
+if ((JSON)); then exec 3>&1 1>&2; else exec 3>/dev/null; fi
+
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/claude-mv.XXXXXX") || { echo "$PROG: error: mktemp failed" >&2; exit $E_ERR; }
+trap 'rm -rf "$TMPD"' EXIT
+: > "$TMPD/busy.txt"; : > "$TMPD/apps.txt"; : > "$TMPD/derived.txt"; : > "$TMPD/wt.txt"; : > "$TMPD/wt_rels.txt"
+
+ROOT=""
+ARMED=0       # 1 once changes may have been made: failures then roll back
+BACKUP=""; RBDIR=""; OLD=""; NEW=""; INTO=""; CROSSFS=0
+
+# ------------------------------------------------------------------ python core
+read -r -d '' PYCODE <<'PYEOF'
+import sys, os, re, json, stat, tempfile, shutil, signal, subprocess, time, glob
+from collections import Counter
+
+E = os.environ
+MAXLEN = 200
+CONFIGS = ('.mcp.json', '.claude/settings.json', '.claude/settings.local.json')
+
+def ctx(k, d=''):
+    return E.get('CMV_' + k, d)
+
+MODE, OLD, NEW = ctx('MODE'), ctx('OLD'), ctx('NEW')
+CH, CJ, HIST, HERDR = ctx('CLAUDE_HOME'), ctx('CLAUDE_JSON'), ctx('HISTORY'), ctx('HERDR_SESSION')
+TMPD, RBDIR, ROOT = ctx('TMPD'), ctx('RBDIR'), ctx('ROOT')
+PLANF = os.path.join(TMPD, 'plan.json')
+RESF = os.path.join(TMPD, 'results.jsonl')
+
+# ---- Claude Code's project-dir naming (verified on Claude Code 2.1.341):
+# every non-alphanumeric char -> '-'; if longer than 200 chars, keep the first
+# 200 and append '-' + base36(abs(java-style 32-bit string hash of the path)).
+def enc(p):
+    return re.sub(r'[^A-Za-z0-9]', '-', p)
+
+def jhash(s):
+    b = s.encode('utf-16-le')
+    h = 0
+    for i in range(0, len(b), 2):
+        h = (h * 31 + (b[i] | (b[i + 1] << 8))) & 0xffffffff
+    return h - (1 << 32) if h >= (1 << 31) else h
+
+def b36(x):
+    d = '0123456789abcdefghijklmnopqrstuvwxyz'
+    s = ''
+    while True:
+        x, r = divmod(x, 36)
+        s = d[r] + s
+        if x == 0:
+            return s
+
+def projname(p):
+    e = enc(p)
+    return e if len(e) <= MAXLEN else e[:MAXLEN] + '-' + b36(abs(jhash(p)))
+
+def under(p, old):
+    return p == old or p.startswith(old + '/')
+
+def rw(p, old, new):
+    return new + p[len(old):] if under(p, old) else p
+
+# Old path at a clean boundary: not preceded by a path-name char; followed by
+# / " ' \ whitespace ) ] } , ; : ` < > | & ? # or end of data. Never followed by
+# a char that continues a name (letters, digits, . - _ + @ ~ ...), so /x/old2,
+# /x/old-x and /x/old.bak are never touched.
+AFTER = r'''(?=[/"'\\\s)\]},;:`<>|&?#]|\Z)'''
+
+def bre(old):
+    return re.compile(rb'(?<![A-Za-z0-9_.\-])' + re.escape(old.encode()) + AFTER.encode())
+
+def sre(old):
+    return re.compile(r'(?<![A-Za-z0-9_.\-])' + re.escape(old) + AFTER)
+
+def fp(name):
+    """Test hooks: injected failure or pause at a named point."""
+    if E.get('CLAUDE_MV_FAIL_AT') == name:
+        raise RuntimeError('injected failure at ' + name)
+    if E.get('CLAUDE_MV_PAUSE_AT') == name:
+        f = E.get('CLAUDE_MV_PAUSE_FILE')
+        if f:
+            open(f, 'w').close()
+        for _ in range(600):
+            time.sleep(0.1)
+
+def on_term(signum, frame):
+    raise SystemExit(128 + signum)
+
+def atomic_write(path, data, mode=None):
+    if mode is None:
+        mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o644
+    d = os.path.dirname(path) or '.'
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.claude-mv.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def readb(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+def first_cwd(path):
+    try:
+        with open(path, 'rb') as f:
+            for line in f:
+                if b'"cwd"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                c = o.get('cwd') if isinstance(o, dict) else None
+                if isinstance(c, str) and c:
+                    return c
+    except OSError:
+        pass
+    return None
+
+def walk_files(d):
+    for root, dirs, files in os.walk(d):
+        dirs.sort()
+        for fn in sorted(files):
+            p = os.path.join(root, fn)
+            if not os.path.islink(p) and os.path.isfile(p):
+                yield p
+
+def load(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+def lines_of(path):
+    try:
+        return [l.rstrip('\n') for l in open(path) if l.strip()]
+    except OSError:
+        return []
+
+def pid_is_live_claude(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        comm = subprocess.run(['ps', '-o', 'comm=', '-p', str(pid)], capture_output=True,
+                              text=True, timeout=5).stdout.strip()
+    except Exception:
+        return True
+    if not comm:
+        return False
+    return os.path.basename(comm) == 'claude'   # otherwise the pid was reused
+
+# ---------------------------------------------------------------- journal
+class Journal:
+    def __init__(self):
+        self.path = os.path.join(RBDIR, 'journal.jsonl')
+        self.snaps = os.path.join(RBDIR, 'snaps')
+        os.makedirs(self.snaps, exist_ok=True)
+        self.n = 0
+        self.f = open(self.path, 'a')
+
+    def add(self, **e):
+        self.f.write(json.dumps(e) + '\n')
+        self.f.flush()
+
+    def snap(self, path, link=True):
+        """Keep the original of a file before it is replaced. link=True only for
+        files we replace atomically ourselves (the old inode stays untouched)."""
+        self.n += 1
+        s = os.path.join(self.snaps, '%d-%06d' % (os.getpid(), self.n))
+        done = False
+        if link:
+            try:
+                os.link(path, s)
+                done = True
+            except OSError:
+                pass
+        if not done:
+            shutil.copy2(path, s)
+        self.add(op='snap', path=path, snap=s)
+
+class Recorder:
+    def __init__(self):
+        self.f = open(RESF, 'a')
+
+    def add(self, **r):
+        self.f.write(json.dumps(r) + '\n')
+        self.f.flush()
+
+def rewrite(path, subs, jr, rec, kind, validate=False):
+    data = readb(path)
+    out, n = data, 0
+    for rx, rep in subs:
+        out, k = rx.subn(lambda m, r=rep: r, out)
+        n += k
+    if not n:
+        return 0
+    was_valid = None
+    if validate:
+        try:
+            json.loads(data)
+            was_valid = True
+        except Exception:
+            was_valid = False
+        if was_valid:
+            json.loads(out)          # raises -> step fails -> rollback
+    if jr:
+        jr.snap(path)
+    atomic_write(path, out)
+    rec.add(kind=kind, path=path, hits=n, lines_before=data.count(b'\n'),
+            lines_after=out.count(b'\n'), bytes_before=len(data), bytes_after=len(out),
+            valid_json_before=was_valid)
+    return n
+
+# ---------------------------------------------------------------- plan
+CANDIDATES = []   # every projects dir that could belong to old (checked by preflight)
+
+def scan_projects(old, new, errors, notes):
+    projects = os.path.join(CH, 'projects')
+    prefix = enc(old)[:MAXLEN]
+    dirs = []
+    if not os.path.isdir(projects):
+        return dirs
+    for name in sorted(os.listdir(projects)):
+        d = os.path.join(projects, name)
+        if not os.path.isdir(d) or os.path.islink(d):
+            continue
+        if not name.startswith(prefix):     # necessary condition for old or below
+            continue
+        CANDIDATES.append(d)
+        jsonls = sorted(os.path.join(d, f) for f in os.listdir(d) if f.endswith('.jsonl'))
+        if not jsonls:
+            jsonls = sorted(p for p in walk_files(d) if p.endswith('.jsonl'))
+        cwds = [c for c in (first_cwd(p) for p in jsonls) if c]
+        home = None
+        if cwds:
+            m = [c for c in cwds if projname(c) == name]
+            if m:
+                homes = set(m)
+                if len(homes) > 1 and any(under(c, old) for c in homes) \
+                        and not all(under(c, old) for c in homes):
+                    errors.append('%s: holds sessions of several folders that encode the same, '
+                                  'some inside old and some not: %s; cannot split it automatically'
+                                  % (name, sorted(homes)))
+                    continue
+                home = Counter(m).most_common(1)[0][0]
+            elif all(under(c, old) for c in cwds):
+                home = Counter(cwds).most_common(1)[0][0]
+                notes.append('%s: no cwd encodes to the dir name; using %r' % (name, home))
+            if home is None or not under(home, old):
+                if any(under(c, old) for c in cwds):
+                    notes.append('%s: belongs to %r (not under old) but mentions old path; '
+                                 'NOT touched' % (name, home or cwds[0]))
+                continue
+            how = 'cwd'
+        else:
+            if name != projname(old):
+                if name.startswith(enc(old) + '-'):
+                    notes.append('%s: no transcripts with cwd; name is ambiguous; NOT touched' % name)
+                continue
+            home, how = old, 'name (no transcripts)'
+        new_home = rw(home, old, new)
+        new_name = projname(new_home)
+        rx = bre(old)
+        rx_self = bre(d) if new_name != name else None
+        files, hits = [], []
+        for p in walk_files(d):
+            files.append(p)
+            try:
+                data = readb(p)
+            except OSError:
+                continue          # reported by preflight
+            n = len(rx.findall(data)) + (len(rx_self.findall(data)) if rx_self else 0)
+            if n:
+                hits.append(dict(rel=os.path.relpath(p, d), hits=n, lines=data.count(b'\n')))
+        dirs.append(dict(src=d, name=name, cwd=home, new_cwd=new_home, new_name=new_name,
+                         dst=os.path.join(projects, new_name), how=how,
+                         nfiles=len(files), files=hits))
+    return dirs
+
+def preflight(p):
+    me = os.getuid()
+    probs = []
+    seen = set()
+    def chk(path, need):
+        if not os.path.lexists(path) or (path, need) in seen:
+            return
+        seen.add((path, need))
+        bad = []
+        if 'r' in need and not os.access(path, os.R_OK):
+            bad.append('read')
+        if 'w' in need and not os.access(path, os.W_OK):
+            bad.append('write')
+        if 'x' in need and not os.access(path, os.X_OK):
+            bad.append('enter')
+        if not bad:
+            return
+        st = os.lstat(path)
+        isdir = stat.S_ISDIR(st.st_mode)
+        try:
+            import pwd
+            owner = pwd.getpwuid(st.st_uid).pw_name
+        except Exception:
+            owner = str(st.st_uid)
+        if st.st_uid != me:
+            fix = 'sudo chown %s %s' % (os.environ.get('USER', str(me)), sh(path))
+        else:
+            fix = 'chmod u+%s %s' % ('rwx' if isdir else 'rw', sh(path))
+        probs.append(dict(path=path, needs=bad, owner=owner, mode=oct(stat.S_IMODE(st.st_mode)),
+                          fix=fix))
+    def chkdir(path):
+        chk(path, 'rwx')
+    projects = os.path.join(CH, 'projects')
+    if p['dirs']:
+        chkdir(projects)
+    # anything unreadable in a candidate dir could hide a transcript that belongs to old
+    for c in CANDIDATES:
+        chk(c, 'rx')
+        for root, dirs, files in os.walk(c):
+            for dn in dirs:
+                chk(os.path.join(root, dn), 'rx')
+            for fn in files:
+                chk(os.path.join(root, fn), 'r')
+    for x in p['dirs']:
+        chkdir(x['src'])
+        withhits = set(f['rel'] for f in x['files'])
+        for root, dirs, files in os.walk(x['src']):
+            for dn in dirs:
+                chk(os.path.join(root, dn), 'rx')
+            if any(os.path.relpath(os.path.join(root, fn), x['src']) in withhits for fn in files):
+                chkdir(root)
+            for fn in files:
+                fpth = os.path.join(root, fn)
+                rel = os.path.relpath(fpth, x['src'])
+                chk(fpth, 'rw' if (rel in withhits and MODE != 'copy') else 'r')
+    for f, active in ((CJ, bool(p['claude_json']['keys'])),
+                      (HIST, p['history']['hits'] > 0),
+                      (HERDR, p['herdr']['action'] == 'rewrite' and bool(p['herdr']['entries']))):
+        if active:
+            chk(f, 'rw')
+            chkdir(os.path.dirname(f))
+    for s in p['sessions']:
+        if s['action'] == 'rewrite':
+            chk(s['path'], 'rw')
+            chkdir(os.path.dirname(s['path']))
+    for c in p['project_files']:
+        if c['hits']:
+            ap = os.path.join(ROOT, c['rel'])
+            chk(ap, 'rw')
+            chkdir(os.path.dirname(ap))
+    if MODE in ('move', 'copy'):
+        chkdir(os.path.dirname(NEW))
+    if MODE == 'move':
+        chkdir(os.path.dirname(OLD))
+        chk(OLD, 'w')
+    if MODE == 'copy':
+        chk(OLD, 'rx')
+    b = ctx('BACKUPS')
+    while b and not os.path.exists(b):
+        b = os.path.dirname(b)
+    if b:
+        chkdir(b)
+    return probs
+
+def sh(s):
+    import shlex
+    return shlex.quote(s)
+
+def herdr_scan(path, old, new):
+    data = load(path)
+    rx = sre(old)
+    hits = []
+    def walk(o, ptr):
+        if isinstance(o, dict):
+            return {(walk(k, ptr + '/<key>') if isinstance(k, str) else k): walk(v, '%s/%s' % (ptr, k))
+                    for k, v in o.items()}
+        if isinstance(o, list):
+            return [walk(v, '%s/%d' % (ptr, i)) for i, v in enumerate(o)]
+        if isinstance(o, str) and rx.search(o):
+            hits.append(dict(ptr=ptr, value=o))
+            return rx.sub(lambda m: new, o)
+        return o
+    out = walk(data, '') if data is not None else None
+    return out, hits
+
+def cmd_plan():
+    old, new = OLD, NEW
+    rx = bre(old)
+    errors, notes = [], []
+    dirs = scan_projects(old, new, errors, notes)
+    targets = Counter(x['new_name'] for x in dirs)
+    for x in dirs:
+        if (x['new_name'] != x['name'] or MODE == 'copy') and os.path.lexists(x['dst']):
+            errors.append('target projects dir already exists (no merging): %s' % x['dst'])
+        if targets[x['new_name']] > 1:
+            errors.append('two projects dirs would map to %s' % x['new_name'])
+
+    cj = dict(exists=os.path.exists(CJ), keys=[], other_refs=0)
+    if cj['exists']:
+        try:
+            data = json.loads(readb(CJ))
+        except Exception as ex:
+            errors.append('cannot parse %s: %s' % (CJ, ex))
+            data = {}
+        pr = data.get('projects') if isinstance(data, dict) else None
+        if isinstance(pr, dict):
+            moving = set(k for k in pr if under(k, old))
+            for k in pr:
+                if under(k, old):
+                    nk = rw(k, old, new)
+                    cj['keys'].append([k, nk])
+                    if nk in pr and nk not in moving:
+                        errors.append('%s: projects key already exists: %s' % (CJ, nk))
+        cj['other_refs'] = max(0, len(rx.findall(readb(CJ))) - len(cj['keys']))
+
+    hist = dict(exists=os.path.exists(HIST), lines=0, hits=0, total_lines=0)
+    if hist['exists']:
+        with open(HIST, 'rb') as f:
+            for line in f:
+                hist['total_lines'] += 1
+                n = len(rx.findall(line))
+                if n:
+                    hist['lines'] += 1
+                    hist['hits'] += n
+
+    sessions = []
+    if MODE != 'copy':
+        for f in sorted(glob.glob(os.path.join(CH, 'sessions', '*.json'))):
+            d = load(f)
+            if not isinstance(d, dict) or not isinstance(d.get('cwd'), str) or not under(d['cwd'], old):
+                continue
+            live = pid_is_live_claude(d.get('pid'))
+            sessions.append(dict(path=f, pid=d.get('pid'), cwd=d['cwd'], live=live,
+                                 hits=len(rx.findall(readb(f))),
+                                 action='skip-live' if live else 'rewrite'))
+
+    rels = [l for l in lines_of(os.path.join(TMPD, 'wt_rels.txt'))]
+    pfiles = []
+    for base in [''] + rels:
+        for c in CONFIGS:
+            rel = os.path.normpath(os.path.join(base, c))
+            ap = os.path.join(ROOT, rel)
+            if os.path.isfile(ap) and not os.path.islink(ap):
+                data = readb(ap)
+                try:
+                    json.loads(data)
+                    valid = True
+                except Exception:
+                    valid = False
+                pfiles.append(dict(rel=rel, hits=len(rx.findall(data)), valid_json=valid,
+                                   lines=data.count(b'\n')))
+
+    herdr = dict(action=ctx('HERDR_ACTION', 'none'), entries=[])
+    if herdr['action'] != 'none' and os.path.exists(HERDR):
+        _, herdr['entries'] = herdr_scan(HERDR, old, new)
+
+    p = dict(mode=MODE, old=old, new=new, root=ROOT, dirs=dirs, claude_json=cj, history=hist,
+             sessions=sessions, project_files=pfiles, herdr=herdr, errors=errors, notes=notes)
+    p['preflight'] = preflight(p)
+    wt = int(ctx('WT_COUNT', '0') or 0)
+    p['nothing_to_do'] = (not dirs and not cj['keys'] and not hist['hits']
+                          and not any(s['action'] == 'rewrite' and s['hits'] for s in sessions)
+                          and not any(c['hits'] for c in pfiles) and not herdr['entries'] and not wt)
+    with open(PLANF, 'w') as f:
+        json.dump(p, f, indent=1)
+    print_plan(p)
+    if errors:
+        return 1
+    if MODE == 'already' and p['nothing_to_do']:
+        return 2
+    if p['preflight']:
+        return 3
+    return 0
+
+def print_plan(p):
+    verb = 'copy' if MODE == 'copy' else 'move'
+    print('Claude projects dirs to %s: %d' % (verb, len(p['dirs'])))
+    for x in p['dirs']:
+        nh = sum(f['hits'] for f in x['files'])
+        print('  %s' % x['name'])
+        print('    cwd   %s   (matched by %s)' % (x['cwd'], x['how']))
+        print('    ->    %s' % x['new_name'])
+        print('    files %d, files with old path %d, occurrences %d'
+              % (x['nfiles'], len(x['files']), nh))
+    for n in p['notes']:
+        print('  note: %s' % n)
+    cj = p['claude_json']
+    print('%s: ' % CJ + ('missing' if not cj['exists'] else '%d projects key(s) to %s'
+                         % (len(cj['keys']), 'duplicate' if MODE == 'copy' else 'move')))
+    for k, nk in cj['keys']:
+        print('    %s  ->  %s' % (k, nk))
+    if cj['other_refs'] > 0:
+        print('    note: %d other mention(s) of old path elsewhere in the file (left unchanged)'
+              % cj['other_refs'])
+    h = p['history']
+    print('%s: ' % HIST + ('missing' if not h['exists'] else '%d line(s), %d occurrence(s) to %s'
+                           % (h['lines'], h['hits'], 'duplicate' if MODE == 'copy' else 'rewrite')))
+    if MODE != 'copy':
+        print('Session records (%s/sessions) under old: %d' % (CH, len(p['sessions'])))
+        for s in p['sessions']:
+            print('    %s  pid %s  %s' % (os.path.basename(s['path']), s['pid'],
+                                         'LIVE: left alone' if s['live'] else 'dead: rewrite'))
+    print('Project config files with old path: %d' % sum(1 for c in p['project_files'] if c['hits']))
+    for c in p['project_files']:
+        if c['hits']:
+            print('    %s: %d occurrence(s)%s' % (c['rel'], c['hits'],
+                                                  '' if c['valid_json'] else ' (not valid JSON now)'))
+    hd = p['herdr']
+    if hd['entries']:
+        print('Herdr session.json entries with old path: %d (%s)' % (
+            len(hd['entries']), 'will be rewritten' if hd['action'] == 'rewrite'
+            else 'Herdr server running: will NOT be changed'))
+        for e in hd['entries']:
+            print('    %s: %s' % (e['ptr'], e['value']))
+    for e in p['errors']:
+        print('  ERROR: %s' % e)
+    if p['preflight']:
+        print('\nPREFLIGHT: %d path(s) are not accessible enough:' % len(p['preflight']))
+        for q in p['preflight'][:40]:
+            print('  %s  (needs %s; owner %s, mode %s)\n      fix: %s'
+                  % (q['path'], '+'.join(q['needs']), q['owner'], q['mode'], q['fix']))
+        if len(p['preflight']) > 40:
+            print('  ... and %d more' % (len(p['preflight']) - 40))
+
+# ---------------------------------------------------------------- apply
+def cmd_apply():
+    signal.signal(signal.SIGTERM, on_term)
+    p = load(PLANF)
+    jr, rec = Journal(), Recorder()
+    old, new = OLD, NEW
+    rx, newb = bre(old), new.encode()
+    copy = MODE == 'copy'
+    total = 0
+    first = True
+    for x in p['dirs']:
+        src, dst = x['src'], x['dst']
+        if copy:
+            jr.add(op='created', path=dst)
+            shutil.copytree(src, dst, symlinks=True)
+        elif src != dst:
+            jr.add(op='rename', src=src, dst=dst)
+            os.rename(src, dst)
+        subs = [(rx, newb)]
+        if x['new_name'] != x['name']:
+            subs.append((bre(src), dst.encode()))
+        n = 0
+        for f in walk_files(dst):
+            k = rewrite(f, subs, None if copy else jr, rec, 'projects')
+            n += k
+            if k and first:
+                first = False
+                fp('mid_projects')
+        total += n
+        print('  %s -> %s: %d replacement(s)%s' % (x['name'], x['new_name'], n,
+                                                   ' (copy)' if copy else ''))
+    print('  projects total replacements: %d' % total)
+    fp('after_projects')
+
+    # ~/.claude.json
+    cj = p['claude_json']
+    if cj['exists'] and cj['keys']:
+        raw = readb(CJ)
+        data = json.loads(raw)
+        pr = data.get('projects')
+        newpr = {}
+        for k, v in pr.items():
+            if under(k, old):
+                nk = rw(k, old, new)
+                if copy:
+                    newpr[k] = v
+                    newpr[nk] = json.loads(json.dumps(v))
+                else:
+                    newpr[nk] = v
+            else:
+                newpr[k] = v
+        data['projects'] = newpr
+        indent = 2 if b'\n' in raw.strip() else None
+        out = json.dumps(data, indent=indent, ensure_ascii=False,
+                         separators=None if indent else (',', ':')).encode()
+        if raw.endswith(b'\n'):
+            out += b'\n'
+        json.loads(out)
+        jr.snap(CJ)
+        atomic_write(CJ, out)
+        rec.add(kind='claude.json', path=CJ, hits=len(cj['keys']), lines_before=raw.count(b'\n'),
+                lines_after=out.count(b'\n'), bytes_before=len(raw), bytes_after=len(out),
+                check_lines=False)
+        print('  %s: %s %d projects key(s)' % (CJ, 'duplicated' if copy else 'moved', len(cj['keys'])))
+    fp('after_claudejson')
+
+    # history
+    if p['history']['hits']:
+        if copy:
+            raw = readb(HIST)
+            out, dup = [], 0
+            for line in raw.splitlines(True):
+                out.append(line)
+                if rx.search(line):
+                    nl = rx.sub(lambda m: newb, line)
+                    if not nl.endswith(b'\n'):
+                        nl = b'\n' + nl
+                    out.append(nl)
+                    dup += 1
+            out = b''.join(out)
+            jr.snap(HIST)
+            atomic_write(HIST, out)
+            rec.add(kind='history', path=HIST, hits=dup, lines_before=raw.count(b'\n'),
+                    lines_after=out.count(b'\n'), bytes_before=len(raw), bytes_after=len(out),
+                    added=dup)
+            print('  %s: duplicated %d line(s)' % (HIST, dup))
+        else:
+            n = rewrite(HIST, [(rx, newb)], jr, rec, 'history')
+            print('  %s: %d replacement(s)' % (HIST, n))
+    fp('after_history')
+
+    # stale session records
+    for s in p['sessions']:
+        if s['action'] != 'rewrite' or not os.path.exists(s['path']):
+            continue
+        if pid_is_live_claude(s['pid']):
+            print('  %s: process came alive meanwhile; left alone' % s['path'])
+            continue
+        n = rewrite(s['path'], [(rx, newb)], jr, rec, 'session', validate=True)
+        print('  %s: %d replacement(s)' % (s['path'], n))
+    fp('after_sessions')
+
+    # project config files (now inside the new folder)
+    for c in p['project_files']:
+        if not c['hits']:
+            continue
+        ap = os.path.join(new, c['rel'])
+        n = rewrite(ap, [(rx, newb)], None if copy else jr, rec, 'project-file', validate=True)
+        print('  %s: %d replacement(s)' % (ap, n))
+    fp('after_configs')
+    return 0
+
+def cmd_snap(*paths):
+    jr = Journal()
+    for pth in paths:
+        if os.path.isfile(pth) and not os.path.islink(pth):
+            jr.snap(pth, link=False)
+    return 0
+
+def cmd_jr(op, *kv):
+    jr = Journal()
+    jr.add(op=op, **dict(x.split('=', 1) for x in kv))
+    return 0
+
+def cmd_herdr(mode):
+    signal.signal(signal.SIGTERM, on_term)
+    if not os.path.exists(HERDR):
+        print('  no Herdr session.json')
+        return 0
+    out, hits = herdr_scan(HERDR, OLD, NEW)
+    if not hits:
+        print('  session.json does not mention old path')
+        return 0
+    for e in hits:
+        print('  %s: %s' % (e['ptr'], e['value']))
+    if mode == 'rewrite':
+        raw = readb(HERDR)
+        indent = 2 if b'\n' in raw.strip() else None
+        b = json.dumps(out, indent=indent, ensure_ascii=False,
+                       separators=None if indent else (',', ':')).encode()
+        if raw.endswith(b'\n'):
+            b += b'\n'
+        jr = Journal()
+        jr.snap(HERDR)
+        atomic_write(HERDR, b)
+        Recorder().add(kind='herdr', path=HERDR, hits=len(hits), lines_before=raw.count(b'\n'),
+                       lines_after=b.count(b'\n'), bytes_before=len(raw), bytes_after=len(b),
+                       check_lines=False)
+        print('  rewrote %d value(s)' % len(hits))
+    else:
+        print('  %d value(s) reference old path (not changed)' % len(hits))
+    return 0
+
+def cmd_verify():
+    p = load(PLANF)
+    old = OLD
+    rx = bre(old)
+    copy = MODE == 'copy'
+    bad = []
+    recs = [json.loads(l) for l in lines_of(RESF)]
+    for r in recs:
+        pth = r['path']
+        if not os.path.exists(pth):
+            bad.append('rewritten file is missing: %s' % pth)
+            continue
+        if r.get('check_lines', True):
+            exp = r['lines_before'] + r.get('added', 0)
+            if r['lines_after'] != exp:
+                bad.append('line count changed in %s: %d -> %d' % (pth, r['lines_before'], r['lines_after']))
+            cur = readb(pth).count(b'\n')
+            if cur != r['lines_after']:
+                bad.append('%s changed after rewrite: %d lines, expected %d' % (pth, cur, r['lines_after']))
+    for x in p['dirs']:
+        d = x['dst']
+        if not os.path.isdir(d):
+            bad.append('missing projects dir %s' % d)
+            continue
+        for f in walk_files(d):
+            n = len(rx.findall(readb(f)))
+            if n:
+                bad.append('%s: %d occurrence(s) of old path' % (f, n))
+        if copy:
+            if not os.path.isdir(x['src']):
+                bad.append('original projects dir disappeared: %s' % x['src'])
+        elif x['src'] != d and os.path.lexists(x['src']):
+            bad.append('old projects dir still exists: %s' % x['src'])
+    if os.path.exists(CJ):
+        try:
+            data = json.loads(readb(CJ))
+            keys = data.get('projects') or {}
+            for k, nk in p['claude_json']['keys']:
+                if nk not in keys:
+                    bad.append('%s: key missing: %s' % (CJ, nk))
+                if copy and k not in keys:
+                    bad.append('%s: original key missing: %s' % (CJ, k))
+                if not copy and k in keys:
+                    bad.append('%s: key still at old path: %s' % (CJ, k))
+        except Exception as ex:
+            bad.append('%s does not parse: %s' % (CJ, ex))
+    if not copy and os.path.exists(HIST) and p['history']['hits']:
+        n = len(rx.findall(readb(HIST)))
+        if n:
+            bad.append('%s: %d occurrence(s) of old path left' % (HIST, n))
+    for c in p['project_files']:
+        ap = os.path.join(NEW, c['rel'])
+        if c['hits'] and (not os.path.isfile(ap) or rx.search(readb(ap))):
+            bad.append('%s still mentions old path (or is missing)' % ap)
+    for s in p['sessions']:
+        if s['action'] == 'rewrite' and os.path.exists(s['path']) and rx.search(readb(s['path'])) \
+                and not pid_is_live_claude(s['pid']):
+            bad.append('%s still mentions old path' % s['path'])
+    for r in recs:
+        if r['kind'] in ('session', 'project-file', 'herdr'):
+            data = readb(r['path'])
+            if r['kind'] != 'herdr' and rx.search(data):
+                bad.append('%s still mentions old path' % r['path'])
+            if r.get('valid_json_before', True) is not False:
+                try:
+                    json.loads(data)
+                except Exception:
+                    bad.append('%s is no longer valid JSON' % r['path'])
+    fp('verify')
+    for b in bad:
+        print('  FAIL: %s' % b)
+    print('  OK' if not bad else '  %d problem(s)' % len(bad))
+    if recs:
+        nb = sum(1 for r in recs if r.get('check_lines', True))
+        print('  integrity: %d rewritten file(s), line counts unchanged' % nb if not bad
+              else '  integrity: see above')
+    return 1 if bad else 0
+
+def cmd_rollback():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if E.get('CLAUDE_MV_FAIL_ROLLBACK') == '1':
+        print('  injected rollback failure')
+        return 1
+    jpath = os.path.join(RBDIR, 'journal.jsonl')
+    entries = []
+    for l in lines_of(jpath):
+        try:
+            entries.append(json.loads(l))
+        except Exception:
+            pass
+    done, failed, dirs = [], [], set()
+    for e in reversed(entries):
+        op = e.get('op')
+        try:
+            if op == 'snap':
+                path, s = e['path'], e['snap']
+                dirs.add(os.path.dirname(path))
+                if os.path.lexists(s):
+                    try:
+                        os.rename(s, path)
+                    except OSError:
+                        tmp = path + '.claude-mv-restore'
+                        shutil.copy2(s, tmp)
+                        os.replace(tmp, path)
+                        os.unlink(s)
+                    done.append('restored %s' % path)
+            elif op == 'rename':
+                src, dst = e['src'], e['dst']
+                if os.path.lexists(dst) and not os.path.lexists(src):
+                    try:
+                        os.rename(dst, src)
+                    except OSError:
+                        subprocess.run(['mv', dst, src], check=True)
+                    done.append('moved back %s -> %s' % (dst, src))
+            elif op == 'created':
+                path = e['path']
+                if os.path.islink(path) or os.path.isfile(path):
+                    os.unlink(path)
+                    done.append('removed %s' % path)
+                elif os.path.isdir(path):
+                    shutil.rmtree(path)
+                    done.append('removed %s' % path)
+        except Exception as ex:
+            failed.append('%s %s: %s' % (op, e, ex))
+    for d in dirs:
+        for t in glob.glob(os.path.join(glob.escape(d), '.claude-mv.*.tmp')):
+            try:
+                os.unlink(t)
+            except OSError:
+                pass
+    with open(os.path.join(TMPD, 'rollback.json'), 'w') as f:
+        json.dump(dict(actions=done, failed=failed, ok=not failed), f)
+    for a in done:
+        print('  %s' % a)
+    for a in failed:
+        print('  FAILED: %s' % a)
+    return 0 if not failed else 1
+
+def cmd_detect(newp):
+    base = os.path.basename(newp)
+    cands = set()
+    d = load(CJ, {})
+    if isinstance(d, dict) and isinstance(d.get('projects'), dict):
+        cands.update(d['projects'].keys())
+    if os.path.exists(HIST):
+        with open(HIST, 'rb') as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                    if isinstance(o.get('project'), str):
+                        cands.add(o['project'])
+                except Exception:
+                    pass
+    projects = os.path.join(CH, 'projects')
+    if os.path.isdir(projects):
+        for name in os.listdir(projects):
+            dd = os.path.join(projects, name)
+            if not os.path.isdir(dd):
+                continue
+            for f in sorted(os.listdir(dd)):
+                if f.endswith('.jsonl'):
+                    c = first_cwd(os.path.join(dd, f))
+                    if c:
+                        cands.add(c)
+    keep = [c for c in cands if isinstance(c, str) and c.startswith('/')
+            and os.path.basename(c.rstrip('/')) == base and not os.path.lexists(c)
+            and not under(c, newp) and not under(newp, c)]
+    keep = sorted(c for c in keep if not any(o != c and under(c, o) for o in keep))
+    for c in keep:
+        print(c)
+    if len(keep) == 1:
+        return 0
+    return 1 if keep else 2
+
+def cmd_samefs(a, b):
+    return 0 if os.stat(a).st_dev == os.stat(b).st_dev else 1
+
+def cmd_report():
+    p = load(PLANF, {}) or {}
+    recs = [json.loads(l) for l in lines_of(RESF)]
+    byp = {}
+    for r in recs:
+        byp[r['path']] = r
+    def rd(name):
+        return lines_of(os.path.join(TMPD, name))
+    dirs = []
+    for x in p.get('dirs', []):
+        det = []
+        for f in x['files']:
+            ap = os.path.join(x['dst'], f['rel'])
+            r = byp.get(ap)
+            det.append(dict(path=f['rel'], hits=f['hits'], lines_before=f['lines'],
+                            lines_after=r['lines_after'] if r else None))
+        dirs.append(dict(src=x['src'], dst=x['dst'], cwd=x['cwd'], new_cwd=x['new_cwd'],
+                         matched_by=x['how'], files=x['nfiles'], files_with_hits=len(x['files']),
+                         occurrences=sum(f['hits'] for f in x['files']), files_detail=det))
+    rb = load(os.path.join(TMPD, 'rollback.json'))
+    out = dict(
+        tool='claude-mv', version=ctx('VERSION'), mode={'already': 'already-moved'}.get(MODE, MODE),
+        apply=ctx('APPLY') == '1', status=ctx('STATUS'), exit_code=int(ctx('EXIT', '1')),
+        message=ctx('MESSAGE') or None, old=OLD or None, new=NEW or None,
+        moved_into=ctx('INTO') or None, cross_filesystem=ctx('CROSSFS') == '1',
+        backup=ctx('BACKUP') or None,
+        busy_sessions=[dict(zip(('pid', 'cwd'), l.split('\t', 1))) for l in rd('busy.txt')],
+        preflight=p.get('preflight', []),
+        projects_dirs=dirs,
+        claude_json=p.get('claude_json'),
+        history=dict(p['history'], lines_after=byp[HIST]['lines_after'] if HIST in byp else None)
+        if p.get('history') else None,
+        sessions=p.get('sessions', []),
+        project_files=[dict(c, lines_after=(byp.get(os.path.join(NEW, c['rel'])) or {}).get('lines_after'))
+                       for c in p.get('project_files', [])],
+        herdr=p.get('herdr'),
+        git_worktrees=rd('wt.txt'),
+        xcode=dict(apps=rd('apps.txt'), derived_data=rd('derived.txt')),
+        rewritten_files=recs,
+        integrity_ok=all(r['lines_before'] + r.get('added', 0) == r['lines_after']
+                         for r in recs if r.get('check_lines', True)),
+        rollback=rb,
+        errors=p.get('errors', []), notes=p.get('notes', []),
+    )
+    json.dump(out, sys.stdout, indent=2)
+    sys.stdout.write('\n')
+    return 0
+
+cmd, args = sys.argv[1], sys.argv[2:]
+fn = globals().get('cmd_' + cmd)
+if not fn:
+    sys.exit('unknown subcommand ' + cmd)
+sys.exit(fn(*args))
+PYEOF
+
+export_ctx() {
+  export CMV_MODE=$MODE CMV_OLD=$OLD CMV_NEW=$NEW CMV_CLAUDE_HOME=$CLAUDE_HOME \
+    CMV_CLAUDE_JSON=$CLAUDE_JSON CMV_HISTORY=$HISTORY CMV_HERDR_SESSION=$HERDR_SESSION \
+    CMV_TMPD=$TMPD CMV_RBDIR=$RBDIR CMV_ROOT=$ROOT CMV_BACKUPS=$CLAUDE_MV_BACKUPS CMV_VERSION=$VERSION \
+    CMV_APPLY=$APPLY CMV_INTO=$INTO CMV_BACKUP=$BACKUP CMV_CROSSFS=$CROSSFS
+}
+py() { export_ctx; "$PY" -I -c "$PYCODE" "$@"; }
+
+# Test hooks (bash side)
+fp() {
+  [[ ${CLAUDE_MV_FAIL_AT:-} == "$1" ]] && { warn "injected failure at $1"; return 1; }
+  if [[ ${CLAUDE_MV_PAUSE_AT:-} == "$1" ]]; then
+    [[ -n ${CLAUDE_MV_PAUSE_FILE:-} ]] && : > "$CLAUDE_MV_PAUSE_FILE"
+    local i=0; while ((i < 300)); do sleep 0.1; i=$((i + 1)); done
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------ finishing
+finish() {  # code status [message]
+  local code=$1 status=$2 msg=${3:-}
+  if ((JSON)); then
+    CMV_STATUS=$status CMV_EXIT=$code CMV_MESSAGE=$msg py report >&3 2>/dev/null
+  fi
+  case $status in
+    ok) lbl done ;;
+    dry-run) lbl "dry run done" ;;
+    cancelled) lbl cancelled ;;
+    nothing-to-do) lbl "nothing to do" ;;
+    rolled-back) lbl "failed: $CUR_STEP (rolled back)" ;;
+    *) lbl "failed: $CUR_STEP" ;;
+  esac
+  exit "$code"
+}
+fail() {  # code status message
+  printf '%s: error: %s\n' "$PROG" "$3" >&2
+  finish "$1" "$2" "$3"
+}
+die() {
+  if ((ARMED)); then abort "$*"; fi
+  fail $E_ERR refused "$*"
+}
+
+print_undo() {
+  hdr "Manual UNDO"
+  "$PY" -I -c '
+import json,sys,shlex
+p=json.load(open(sys.argv[1]))
+for d in p["dirs"]:
+    if d["src"]!=d["dst"] or p["mode"]=="copy": print("  rm -rf "+shlex.quote(d["dst"]))
+' "$TMPD/plan.json" 2>/dev/null
+  case $MODE in
+    move)
+      ((SYMLINK)) && printf '  rm %q\n' "$OLD"
+      printf '  mv %q %q\n' "$NEW" "$OLD" ;;
+    copy) printf '  rm -rf %q\n' "$NEW" ;;
+  esac
+  [[ -n $BACKUP ]] && printf '  tar -C / -xzf %q\n' "$BACKUP"
+  if [[ $MODE == move && -s $TMPD/wt.txt ]]; then
+    printf '  git -C %q worktree repair' "$OLD"
+    while IFS= read -r p; do [[ $p == "$NEW"/* ]] && p=$OLD${p#"$NEW"}; printf ' %q' "$p"; done < "$TMPD/wt.txt"
+    echo
+  fi
+  [[ $MODE == already ]] && printf '  # the folder itself stays where you moved it: %q\n' "$NEW"
+  [[ -s $TMPD/derived.txt ]] && echo "  # DerivedData was deleted; Xcode rebuilds it"
+}
+
+abort() {  # roll back everything recorded in the journal
+  trap '' INT TERM
+  ARMED=0
+  printf '%s: error: %s\n' "$PROG" "$1" >&2
+  hdr "ROLLING BACK"
+  if py rollback; then
+    rm -rf "$RBDIR"
+    echo "  Rolled back. Everything is as it was before. Backup kept: ${BACKUP:-none}"
+    finish $E_ROLLEDBACK rolled-back "$1; rolled back"
+  fi
+  echo "  ROLLBACK FAILED. Journal and snapshots kept in: $RBDIR"
+  print_undo
+  finish $E_RBFAIL rollback-failed "$1; rollback failed"
+}
+
+on_signal() {
+  if ((ARMED)); then abort "interrupted by SIG$1"; fi
+  trap '' INT TERM
+  echo "Interrupted. Nothing was changed." >&2
+  finish $E_CANCEL cancelled "interrupted by SIG$1 before any change"
+}
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
+bad_chars() { [[ $1 == *$'\n'* || $1 == *'"'* || $1 == *'\'* ]]; }
+strip_slashes() { local p=$1; while [[ $p == */ && $p != / ]]; do p=${p%/}; done; printf '%s' "$p"; }
+abspath() { "$PY" -I -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1"; }
+
+# ================================================================== 1. checks
+if ((APPLY)); then stage 1/8 checks; else stage "dry run:" checks; fi
+
+if [[ $MODE == already ]]; then
+  NEW_IN=$(strip_slashes "${ARGS[${#ARGS[@]}-1]}")
+  [[ -L $NEW_IN ]] && die "new is a symlink; pass the real folder: $NEW_IN"
+  [[ -d $NEW_IN ]] || die "--already-moved: new folder must exist: $NEW_IN"
+  NEW=$(realpath "$NEW_IN") || die "realpath failed: $NEW_IN"
+  if ((${#ARGS[@]} == 2)); then
+    OLD_IN=$(strip_slashes "${ARGS[0]}")
+    [[ -e $OLD_IN || -L $OLD_IN ]] && die "--already-moved: old path still exists: $OLD_IN"
+    OLD_PARENT=$(dirname -- "$OLD_IN")
+    if [[ -d $OLD_PARENT ]]; then
+      OLD=$(realpath "$OLD_PARENT")/$(basename -- "$OLD_IN"); OLD=${OLD//\/\//\/}
+    else
+      OLD=$(abspath "$OLD_IN")
+    fi
+  else
+    export_ctx
+    cands=$(py detect "$NEW"); rc=$?
+    case $rc in
+      0) OLD=$cands; echo "Detected old location from Claude's records: $OLD" ;;
+      1) printf 'Several recorded locations could be the old folder:\n%s\n' "$(printf '%s\n' "$cands" | sed 's/^/  /')" >&2
+         fail $E_ERR refused "ambiguous old location; pass it explicitly: $PROG --already-moved <old> $NEW" ;;
+      *) echo "No recorded Claude state for a missing folder named '$(basename -- "$NEW")'." >&2
+         finish $E_NOOP nothing-to-do "no recorded state found for a missing folder named $(basename -- "$NEW")" ;;
+    esac
+  fi
+  [[ $OLD == "$NEW" ]] && die "old and new are the same"
+  [[ $NEW == "$OLD"/* || $OLD == "$NEW"/* ]] && die "old and new are inside each other"
+else
+  OLD_IN=$(strip_slashes "${ARGS[0]}")
+  NEW_TYPED=${ARGS[1]}
+  NEW_IN=$(strip_slashes "$NEW_TYPED")
+  [[ -n $OLD_IN && -n $NEW_IN && $OLD_IN != / ]] || die "paths must not be empty or /"
+  [[ -e $OLD_IN || -L $OLD_IN ]] || die "old folder does not exist: $OLD_IN"
+  [[ -L $OLD_IN ]] && die "old folder is a symlink; pass the real folder: $OLD_IN"
+  [[ -d $OLD_IN ]] || die "old is not a directory: $OLD_IN"
+  OLD=$(realpath "$OLD_IN") || die "realpath failed: $OLD_IN"
+
+  # Destination, GNU mv style: existing dir => move INTO it.
+  ASK=0
+  if [[ -L $NEW_IN ]]; then
+    die "new is a symlink ($NEW_IN -> $(readlink "$NEW_IN")); refusing to keep it simple. Pass the real path."
+  elif [[ -d $NEW_IN ]]; then
+    INTO=$(realpath "$NEW_IN") || die "realpath failed: $NEW_IN"
+    [[ $NEW_TYPED == */ ]] || ((YES)) || ASK=1
+    NEW_IN=${INTO%/}/$(basename -- "$OLD")
+  elif [[ -e $NEW_IN ]]; then
+    die "new already exists and is not a directory: $NEW_IN"
+  fi
+
+  # All checks below apply to the FINAL path.
+  [[ -e $NEW_IN || -L $NEW_IN ]] && die "final path already exists: $NEW_IN"
+  NEW_PARENT_IN=$(dirname -- "$NEW_IN")
+  [[ -d $NEW_PARENT_IN ]] || die "parent of new does not exist: $NEW_PARENT_IN"
+  NEW_PARENT=$(realpath "$NEW_PARENT_IN") || die "realpath failed: $NEW_PARENT_IN"
+  NEW_BASE=$(basename -- "$NEW_IN")
+  [[ $NEW_BASE == . || $NEW_BASE == .. ]] && die "bad new name: $NEW_IN"
+  NEW=${NEW_PARENT%/}/$NEW_BASE
+  [[ $OLD == / ]] && die "refusing to move /"
+  [[ $NEW == "$OLD" ]] && die "old and new are the same"
+  [[ $NEW == "$OLD"/* ]] && die "new is inside old"
+
+  if ((ASK)); then
+    { exec 4</dev/tty; } 2>/dev/null || die "$INTO already exists, so $(basename -- "$OLD") would be moved INTO it, and there is no terminal to confirm. Use a trailing slash ($NEW_TYPED/) or -y."
+    {
+      printf 'WARNING: %s already exists, so %s will be moved INTO it:\n' "$INTO" "$(basename -- "$OLD")"
+      printf '  %s  ->  %s\n' "$OLD" "$NEW"
+      printf 'If you meant to move into it, add a trailing slash (%s/) to skip this question.\n' "$NEW_TYPED"
+      printf 'Did you really mean it? [y/N] '
+    } >&2
+    ans=""; read -r ans <&4; exec 4<&-
+    case $ans in
+      y|Y|yes) ;;
+      *) echo "Cancelled. Nothing was changed." >&2; finish $E_CANCEL cancelled "cancelled by user" ;;
+    esac
+  fi
+  if [[ $MODE == move ]]; then
+    if [[ ${CLAUDE_MV_FORCE_CROSSFS:-} == 1 ]] || ! "$PY" -I -c "$PYCODE" samefs "$OLD" "$NEW_PARENT" 2>/dev/null; then
+      CROSSFS=1
+    fi
+  fi
+fi
+bad_chars "$OLD" && die "paths containing newline, '\"' or '\\' are not supported: $OLD"
+bad_chars "$NEW" && die "paths containing newline, '\"' or '\\' are not supported: $NEW"
+
+case $MODE in
+  move) ROOT=$OLD; MLABEL=MOVE ;;
+  copy) ROOT=$OLD; MLABEL=COPY ;;
+  already) ROOT=$NEW; MLABEL="ALREADY MOVED (Claude state only)" ;;
+esac
+B=""; R=""
+[[ -t 1 ]] && { B=$'\e[1m'; R=$'\e[0m'; }
+RUN=$([[ $APPLY == 1 ]] && echo APPLY || echo "DRY RUN (nothing will be changed; use --apply)")
+printf '%s %s — %s — %s\n  old:   %s\n  final: %s%s%s\n' "$PROG" "$VERSION" "$MLABEL" "$RUN" "$OLD" "$B" "$NEW" "$R"
+[[ -n $INTO ]] && printf '         (moved INTO existing %s)\n' "$INTO"
+((CROSSFS)) && printf '         (different filesystem: copy, verify, then delete the original)\n'
+printf '  CLAUDE_HOME=%s\n  CLAUDE_JSON=%s\n  HERDR_HOME=%s\n' "$CLAUDE_HOME" "$CLAUDE_JSON" "$HERDR_HOME"
+
+# ---- running Claude sessions inside the folder
+hdr "Running Claude processes"
+busy=0
+while read -r pid comm; do
+  [[ ${comm##*/} == claude ]] || continue
+  cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+  [[ -z $cwd ]] && continue
+  if [[ $cwd == "$OLD" || $cwd == "$OLD"/* ]] || { [[ $MODE == already ]] && [[ $cwd == "$NEW" || $cwd == "$NEW"/* ]]; }; then
+    echo "  BUSY: claude pid $pid has cwd $cwd"; printf '%s\t%s\n' "$pid" "$cwd" >> "$TMPD/busy.txt"; busy=1
+  fi
+done < <(ps -axo pid=,comm=)
+if ((busy)); then
+  if ((APPLY)); then fail $E_BUSY busy "quit the Claude session(s) above first"; fi
+  echo "  WARNING: --apply will refuse until the Claude session(s) above are closed."
+  echo "  Showing the full plan anyway."
+else
+  echo "  none inside the folder"
+fi
+
+# ---- git worktrees
+IS_GIT=0
+WT_NEW=()   # linked worktrees at their post-move paths
+if git -C "$ROOT" rev-parse --show-toplevel >/dev/null 2>&1 && \
+   [[ $(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null) == "$ROOT" ]]; then
+  IS_GIT=1
+  while IFS= read -r line; do
+    p=${line#worktree }
+    [[ $p == "$ROOT" ]] && continue
+    [[ $p == "$OLD"/* ]] && p=$NEW${p#"$OLD"}
+    # in copy mode only worktrees inside the folder belong to the copy
+    [[ $MODE == copy && $p != "$NEW"/* ]] && continue
+    WT_NEW+=("$p")
+    printf '%s\n' "$p" >> "$TMPD/wt.txt"
+    [[ $p == "$NEW"/* ]] && printf '%s\n' "${p#"$NEW"/}" >> "$TMPD/wt_rels.txt"
+  done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null | grep '^worktree ')
+fi
+export CMV_WT_COUNT=${#WT_NEW[@]}
+
+# ---- Herdr
+herdr_running() {
+  case ${CLAUDE_MV_HERDR_RUNNING:-} in 1) return 0 ;; 0) return 1 ;; esac
+  ps -axo comm= | awk -F/ 'tolower($NF) ~ /^herdr/ {f=1} END {exit !f}'
+}
+HERDR_ACTION=none
+if [[ $MODE != copy && -f $HERDR_SESSION ]] && grep -qF -- "$OLD" "$HERDR_SESSION"; then
+  if herdr_running; then HERDR_ACTION=report; else HERDR_ACTION=rewrite; fi
+fi
+export CMV_HERDR_ACTION=$HERDR_ACTION
+
+# ---- Xcode
+APPS=(); DERIVED=()
+while IFS= read -r -d '' p; do
+  case ${p##*/} in
+    DerivedData*) DERIVED+=("$p"); q=$p; [[ $q == "$OLD"/* ]] && q=$NEW${q#"$OLD"}; printf '%s\n' "$q" >> "$TMPD/derived.txt" ;;
+    *.app) APPS+=("$p"); printf '%s\n' "$p" >> "$TMPD/apps.txt" ;;
+  esac
+done < <(find "$ROOT" \( -name node_modules -o -name .git \) -prune -o \
+              \( -type d \( -name 'DerivedData*' -o -name '*.app' \) -print0 -prune \) 2>/dev/null)
+
+# ---- the plan (Claude state + preflight)
+hdr "Claude state"
+py plan; plan_rc=$?
+PREFLIGHT_BAD=0
+case $plan_rc in
+  0) ;;
+  2) echo; echo "Nothing to do: no Claude state, worktree or Herdr entry refers to $OLD."
+     finish $E_NOOP nothing-to-do "no state refers to old path" ;;
+  3) PREFLIGHT_BAD=1 ;;
+  *) fail $E_ERR refused "plan failed; nothing changed" ;;
+esac
+
+if [[ $HERDR_ACTION == report ]]; then
+  hdr "Herdr ($HERDR_SESSION)"
+  echo "  The Herdr server is running, so session.json will NOT be changed (it would"
+  echo "  overwrite it). Panes listed above keep pointing at the old folder."
+fi
+
+if [[ $MODE == move ]]; then
+  hdr "Xcode"
+  echo "  .app bundles to unregister from LaunchServices: ${#APPS[@]}"
+  for a in "${APPS[@]}"; do echo "    $a"; done
+fi
+if ((${#DERIVED[@]})); then
+  [[ $MODE == move ]] || hdr "Xcode"
+  echo "  DerivedData dirs to delete after success: ${#DERIVED[@]}"
+  while IFS= read -r d; do echo "    $d"; done < "$TMPD/derived.txt"
+fi
+
+hdr "Git"
+if ((IS_GIT)); then
+  echo "  git repo; linked worktrees to repair: ${#WT_NEW[@]}"
+  for p in "${WT_NEW[@]}"; do echo "    $p"; done
+else
+  echo "  not a git repo root"
+fi
+
+hdr "Folder"
+case $MODE in
+  move) if ((CROSSFS)); then echo "  copy $OLD -> $NEW, then delete $OLD after verification"
+        else echo "  mv $OLD $NEW"; fi
+        ((SYMLINK)) && echo "  ln -s $NEW $OLD" ;;
+  copy) echo "  copy $OLD -> $NEW (original untouched)" ;;
+  already) echo "  (already moved by hand; not touched)" ;;
+esac
+
+if ((PREFLIGHT_BAD)); then
+  if ((APPLY)); then fail $E_ERR refused "preflight failed: fix the permissions listed above"; fi
+  printf '\nWARNING: --apply will refuse until the permission problems above are fixed.\n'
+fi
+
+if ((APPLY == 0)); then
+  ((busy)) && printf '\nWARNING: Claude session(s) are open inside the folder (listed at the top); --apply will refuse until they are closed.\n'
+  printf '\nDry run complete. Nothing was changed. Re-run with --apply to do it.\n'
+  finish $E_OK dry-run ""
+fi
+
+fp before_backup || die "failed before backup"
+
+# ================================================================== 2. backup
+stage 2/8 backup
+hdr "Backup"
+mkdir -p "$CLAUDE_MV_BACKUPS" || die "cannot create $CLAUDE_MV_BACKUPS"
+BACKUP="$CLAUDE_MV_BACKUPS/$(date +%Y%m%d-%H%M%S)-$(basename -- "$OLD").tar.gz"
+n=0; while [[ -e $BACKUP ]]; do n=$((n + 1)); BACKUP="${BACKUP%.tar.gz}"; BACKUP="${BACKUP%-[0-9]}-$n.tar.gz"; done
+RBDIR="${BACKUP%.tar.gz}.rollback"
+BLIST=$TMPD/backup.list
+"$PY" -I -c '
+import json,sys,os
+p=json.load(open(sys.argv[1]))
+out=[]
+if p["mode"]!="copy":
+    out += [d["src"] for d in p["dirs"]]
+    out += [s["path"] for s in p["sessions"] if s["action"]=="rewrite"]
+    out += [os.path.join(p["root"], c["rel"]) for c in p["project_files"] if c["hits"]]
+    if p["herdr"]["action"]=="rewrite" and p["herdr"]["entries"]: out.append(sys.argv[4])
+out += [f for f in (sys.argv[2], sys.argv[3]) if os.path.isfile(f)]
+for f in out: print(f.lstrip("/"))
+' "$TMPD/plan.json" "$CLAUDE_JSON" "$HISTORY" "$HERDR_SESSION" > "$BLIST" || die "backup list failed"
+if [[ -s $BLIST ]]; then
+  tar -C / -czf "$BACKUP" -T "$BLIST" || die "backup failed; nothing changed"
+  tar -tzf "$BACKUP" >/dev/null || die "backup unreadable; nothing changed"
+  echo "  $BACKUP"
+else
+  BACKUP=""
+  echo "  nothing to back up"
+fi
+mkdir -p "$RBDIR/snaps" || die "cannot create rollback dir $RBDIR"
+ARMED=1
+jr() { py jr "$@"; }
+fp after_backup || die "failed after backup"
+
+# ================================================================== 3. xcode
+stage 3/8 xcode
+if [[ $MODE == move ]] && ((${#APPS[@]})); then
+  hdr "Xcode"
+  for a in "${APPS[@]}"; do
+    if [[ -x $LSREGISTER ]]; then
+      if "$LSREGISTER" -u "$a" >/dev/null 2>&1; then echo "  unregistered $a"
+      else echo "  $a was not registered (nothing to do)"; fi
+    fi
+  done
+fi
+
+# ================================================================== 4. folder
+stage 4/8 "moving folder"
+DITTO=/usr/bin/ditto
+copy_tree() { if [[ -x $DITTO ]]; then "$DITTO" "$1" "$2"; else cp -pPR "$1" "$2"; fi; }
+hdr "Folder"
+case $MODE in
+  move)
+    if ((CROSSFS)); then
+      jr created "path=$NEW" || die "journal write failed"
+      copy_tree "$OLD" "$NEW" || die "copy to $NEW failed"
+      echo "  copied $OLD -> $NEW (original is deleted after verification)"
+    else
+      jr rename "src=$OLD" "dst=$NEW" || die "journal write failed"
+      mv -- "$OLD" "$NEW" || die "mv failed"
+      echo "  moved $OLD -> $NEW"
+      if ((SYMLINK)); then
+        jr created "path=$OLD" || die "journal write failed"
+        ln -s "$NEW" "$OLD" || die "symlink failed"
+        echo "  symlink $OLD -> $NEW"
+      fi
+    fi ;;
+  copy)
+    jr created "path=$NEW" || die "journal write failed"
+    copy_tree "$OLD" "$NEW" || die "copy to $NEW failed"
+    echo "  copied $OLD -> $NEW" ;;
+  already) echo "  (already at $NEW)" ;;
+esac
+fp after_move || die "failed after moving the folder"
+
+# ================================================================== 5. claude state
+stage 5/8 "claude state"
+hdr "Claude state"
+py apply || die "updating Claude state failed"
+
+# ================================================================== 6. git
+stage 6/8 git
+if ((${#WT_NEW[@]})); then
+  hdr "git worktree repair"
+  snaps=("$NEW/.git/config")
+  for g in "$NEW"/.git/worktrees/*/gitdir; do [[ -f $g ]] && snaps+=("$g"); done
+  for p in "${WT_NEW[@]}"; do snaps+=("$p/.git"); done
+  py snap "${snaps[@]}" || die "snapshot of git files failed"
+  git -C "$NEW" worktree repair "${WT_NEW[@]}" || die "git worktree repair failed"
+fi
+fp after_git || die "failed after git"
+
+# ================================================================== 7. herdr
+stage 7/8 herdr
+case $HERDR_ACTION in
+  rewrite)
+    hdr "Herdr"
+    if herdr_running; then
+      echo "  Herdr started meanwhile; NOT rewritten:"
+      py herdr scan
+    else
+      py herdr rewrite || die "Herdr session.json update failed"
+    fi ;;
+  report)
+    hdr "Herdr"
+    echo "  Herdr is running; session.json NOT changed. These entries still point at the old folder:"
+    py herdr scan ;;
+esac
+fp after_herdr || die "failed after Herdr"
+
+# ================================================================== 8. verify
+stage 8/8 verify
+hdr "Verify"
+py verify || die "verification failed"
+
+# ---- commit point: from here on nothing is rolled back
+ARMED=0
+rm -rf "$RBDIR"
+
+if [[ $MODE == move ]] && ((CROSSFS)); then
+  hdr "Removing original (different filesystem)"
+  if rm -rf -- "$OLD"; then echo "  deleted $OLD"
+  else warn "could not fully delete $OLD; remove it by hand"; fi
+  if ((SYMLINK)); then ln -s "$NEW" "$OLD" && echo "  symlink $OLD -> $NEW" || warn "symlink failed"; fi
+fi
+if [[ -s $TMPD/derived.txt ]]; then
+  hdr "Xcode DerivedData"
+  while IFS= read -r d; do
+    [[ -d $d ]] || continue
+    rm -rf -- "$d" && echo "  deleted $d" || warn "could not delete $d"
+  done < "$TMPD/derived.txt"
+fi
+if ((IS_GIT)); then
+  hdr "git status --short"
+  st=$(git -C "$NEW" status --short 2>&1); echo "${st:-  (clean)}" | head -20
+  n=$(printf '%s' "$st" | grep -c .); ((n > 20)) && echo "  ... $n entries total"
+fi
+
+hdr "Next steps"
+printf '  cd %q && claude\n  /resume   (your sessions should be listed)\n  check memory: /memory\n' "$NEW"
+print_undo
+
+printf '\nDone.\n'
+finish $E_OK ok ""
