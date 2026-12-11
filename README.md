@@ -1,5 +1,7 @@
 # claude-mv
 
+**ATTENTION:** Current script is Mac-only! It will soon be a Mac/Linux binary. 
+
 Move (or copy) a project folder **and** the Claude Code state that is keyed by
 its path, so `/resume`, memory, per-project settings and history keep working at
 the new location.
