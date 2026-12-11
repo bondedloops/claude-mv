@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Fixture builder/checker for claude-mv tests. Never touches real state.
 
   fixture.py build ROOT                -> creates the fixture, prints OLD

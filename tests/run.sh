@@ -1,18 +1,30 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # claude-mv test suite. Fixture-based only: every test builds its own fake
 # CLAUDE_HOME / ~/.claude.json / Herdr dir / project folder under a temp dir.
 # Never touches real Claude, Herdr or project state.
 #
-# Usage: tests/run.sh [test-name-substring...]
-# Runs with macOS /bin/bash 3.2 and /usr/bin/python3 3.9.
+# Usage: CLAUDE_MV_BIN=/path/to/claude-mv tests/run.sh [test-name-substring...]
+# The binary must be built with the test hooks:
+#   cargo build --release --features test-hooks
+#   CLAUDE_MV_BIN=$PWD/target/release/claude-mv bash tests/run.sh
+# Works on macOS (BSD tools) and Linux (GNU tools). Needs python3, git, tar;
+# a C compiler (cc) is optional (fake `claude`/`node` processes).
 
 set -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
-CMV="$SRC/claude-mv"
-PY=/usr/bin/python3
+CMV=${CLAUDE_MV_BIN:-}
+if [[ -z $CMV ]]; then
+  echo "tests/run.sh: set CLAUDE_MV_BIN to the claude-mv binary (built with --features test-hooks)" >&2
+  exit 2
+fi
+[[ $CMV == /* ]] || CMV=$PWD/$CMV
+[[ -x $CMV && -f $CMV ]] || { echo "tests/run.sh: CLAUDE_MV_BIN is not an executable file: $CMV" >&2; exit 2; }
+PY=${PY:-$(command -v python3)}
+[[ -n $PY ]] || { echo "tests/run.sh: python3 not found" >&2; exit 2; }
 FX="$HERE/fixture.py"
-BASH_BIN=${BASH_BIN:-/bin/bash}
+BASH_BIN=${BASH_BIN:-$(command -v bash)}
+IS_ROOT=0; [[ $(id -u) == 0 ]] && IS_ROOT=1
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/claude-mv-tests.XXXXXX")
 WORK=$(cd "$WORK" && pwd -P)
@@ -35,7 +47,10 @@ fresh() {
   LOG=$(dirname "$R")/log
   cd "$R" || return 1
 }
-cmv() { "$BASH_BIN" "$CMV" "$@"; }          # never inherits a tty from here
+cmv() { "$CMV" "$@"; }
+# run without a controlling terminal (so /dev/tty cannot be opened)
+notty() { "$PY" -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@"; }
+fmode() { "$PY" -c 'import os,stat,sys; print("%o" % stat.S_IMODE(os.stat(sys.argv[1]).st_mode))' "$1"; }
 snap() { "$PY" "$FX" tree "$R" backups > "$1"; }
 same_tree() {  # file1 file2
   if ! diff -q "$1" "$2" >/dev/null; then
@@ -48,10 +63,19 @@ hasnt() { if grep -qF -- "$2" "$1"; then echo "unexpected in output: $2"; return
 check_state() { "$PY" "$FX" check "$R" "$1" "$2" || { echo "state check ($1) failed"; return 1; }; }
 no_rollback_dirs() { if ls "$R/backups" 2>/dev/null | grep -q rollback; then echo "rollback dir left"; return 1; fi; }
 wt_ok() { git -C "$1" status --short >/dev/null 2>&1 || { echo "worktree broken: $1"; return 1; }; }
+# script(1): util-linux wants `script -qec "cmd" /dev/null`, BSD `script -q /dev/null cmd...`
+pty_run() {
+  if script --version 2>/dev/null | grep -q util-linux; then
+    local c="" a; for a in "$@"; do c="$c $(printf '%q' "$a")"; done
+    script -qec "$c" /dev/null
+  else
+    script -q /dev/null "$@"
+  fi
+}
 pty_answer() {  # answer cmd... : run under a pty, type answer after a delay
   local ans=$1; shift
   { "$PY" -c 'import time; time.sleep(1.5)'; printf '%s\n' "$ans"; "$PY" -c 'import time; time.sleep(2)'; } \
-    | script -q /dev/null "$@" 2>&1 | tr -d '\r'
+    | pty_run "$@" 2>&1 | tr -d '\r'
 }
 # run in its own process group with default SIGINT handling, return its pid
 spawn_group() {
@@ -70,7 +94,17 @@ fake_claude_bin() {
   cc -o "$WORK/fakebin/claude" "$WORK/fakebin/c.c" 2>/dev/null || return 1
   FAKE_CLAUDE=$WORK/fakebin/claude
 }
+FAKE_NODE=""
+fake_node_bin() {  # a process named `node` (argv is whatever we pass)
+  [[ -n $FAKE_NODE ]] && return 0
+  command -v cc >/dev/null 2>&1 || return 1
+  mkdir -p "$WORK/fakenode"
+  printf '#include <unistd.h>\nint main(){sleep(60);return 0;}\n' > "$WORK/fakenode/c.c"
+  cc -o "$WORK/fakenode/node" "$WORK/fakenode/c.c" 2>/dev/null || return 1
+  FAKE_NODE=$WORK/fakenode/node
+}
 skip() { echo "SKIP: $*"; return 77; }
+sleep_s() { "$PY" -c 'import sys,time; time.sleep(float(sys.argv[1]))' "$1"; }
 
 # ================================================================== tests
 t_help_version_exitcodes() {
@@ -125,7 +159,7 @@ t_apply_move_full() {
   [[ $(git -C "$NEW" worktree list | wc -l) -eq 2 ]] || return 1
   has "$LOG" "integrity: 21 rewritten file(s), line counts unchanged" || return 1
   [[ ! -e $NEW/sub/DerivedData ]] || { echo "DerivedData not deleted"; return 1; }
-  [[ $(stat -f %Lp "$CLAUDE_HOME/sessions/dead.json") == 600 ]] || { echo "mode not kept"; return 1; }
+  [[ $(fmode "$CLAUDE_HOME/sessions/dead.json") == 600 ]] || { echo "mode not kept"; return 1; }
   ls "$R/backups"/*.tar.gz >/dev/null || return 1
   no_rollback_dirs || return 1
 }
@@ -168,7 +202,7 @@ t_sibling_and_others_untouched() {
 rollback_at() {  # failpoint [extra env...]
   fresh || return 1
   snap "$WORK/a"
-  env CLAUDE_MV_FAIL_AT="$1" "${@:2}" "$BASH_BIN" "$CMV" --apply "$OLD" "$NEW" > "$LOG" 2>&1
+  env CLAUDE_MV_FAIL_AT="$1" "${@:2}" "$CMV" --apply "$OLD" "$NEW" > "$LOG" 2>&1
   expect_rc $? 4 || return 1
   has "$LOG" "Rolled back. Everything is as it was before." || return 1
   snap "$WORK/b"; same_tree "$WORK/a" "$WORK/b" || return 1
@@ -197,7 +231,7 @@ signal_at() {  # pausepoint signal expected-rc
   fresh || return 1
   snap "$WORK/a"
   local pf=$WORK/paused.$RANDOM
-  CLAUDE_MV_PAUSE_AT=$1 CLAUDE_MV_PAUSE_FILE=$pf spawn_group "$BASH_BIN" "$CMV" --apply "$OLD" "$NEW" > "$LOG" 2>&1
+  CLAUDE_MV_PAUSE_AT=$1 CLAUDE_MV_PAUSE_FILE=$pf spawn_group "$CMV" --apply "$OLD" "$NEW" > "$LOG" 2>&1
   local pid=$SPAWNED
   wait_file "$pf" || { echo "never reached $1"; kill -9 -- -"$pid" 2>/dev/null; return 1; }
   kill -"$2" -- -"$pid"
@@ -205,8 +239,8 @@ signal_at() {  # pausepoint signal expected-rc
   snap "$WORK/b"; same_tree "$WORK/a" "$WORK/b" || return 1
   no_rollback_dirs || return 1
 }
-t_sigint_after_move_bash()      { signal_at after_move INT 4; }
-t_sigint_mid_projects_python()  { signal_at mid_projects INT 4; }
+t_sigint_after_move()           { signal_at after_move INT 4; }
+t_sigint_mid_projects()         { signal_at mid_projects INT 4; }
 t_sigterm_after_git()           { signal_at after_git TERM 4; }
 t_sigterm_after_claudejson()    { signal_at after_claudejson TERM 4; }
 t_sigint_before_changes() {
@@ -237,6 +271,7 @@ t_crossfs_move_success() {
 }
 
 t_preflight_refusal() {
+  ((IS_ROOT)) && { skip "running as root: permission denial cannot be tested"; return; }
   fresh || return 1
   local f=$CLAUDE_HOME/projects/$("$PY" "$FX" projname "$OLD/app")/s2.jsonl
   chmod 000 "$f"
@@ -275,19 +310,26 @@ t_busy_sessions() {
 }
 
 t_sessions_live_vs_dead() {
-  fake_claude_bin || { skip "no C compiler for a fake 'claude' process"; return; }
+  # a live session record under the folder means a session is open: refuse;
+  # once its process is gone the (now stale) record is rewritten
   fresh || return 1
-  ( cd "$R" && exec "$FAKE_CLAUDE" ) &          # live, but cwd outside old
+  sleep 60 &
   local bp=$!
-  "$PY" -c 'import time; time.sleep(0.3)'
   printf '{"pid": %d, "cwd": "%s/app", "note": "%s"}\n' "$bp" "$OLD" "$OLD" > "$CLAUDE_HOME/sessions/live.json"
-  cp "$CLAUDE_HOME/sessions/live.json" "$WORK/live"
-  cmv --apply "$OLD" "$NEW" > "$LOG" 2>&1; local rc=$?
+  snap "$WORK/a"
+  cmv "$OLD" "$NEW" > "$LOG.dry" 2>&1; local rc1=$?
+  cmv --apply "$OLD" "$NEW" > "$LOG" 2>&1; local rc2=$?
+  snap "$WORK/b"
   kill $bp 2>/dev/null; wait $bp 2>/dev/null
-  expect_rc $rc 0 || return 1
-  has "$LOG" "LIVE: left alone" || return 1
-  cmp -s "$WORK/live" "$CLAUDE_HOME/sessions/live.json" || { echo "live record changed"; return 1; }
+  expect_rc $rc1 0 || return 1
+  has "$LOG.dry" "live.json  pid $bp  LIVE: left alone" || return 1
+  has "$LOG.dry" "BUSY: claude pid $bp has cwd $OLD/app (live session record sessions/live.json" || return 1
+  expect_rc $rc2 3 || return 1
+  same_tree "$WORK/a" "$WORK/b" || return 1
+  cmv --apply "$OLD" "$NEW" > "$LOG" 2>&1; expect_rc $? 0 || return 1
+  has "$LOG" "live.json  pid $bp  dead: rewrite" || return 1
   grep -qF "\"cwd\": \"$NEW/app\"" "$CLAUDE_HOME/sessions/dead.json" || { echo "dead record not rewritten"; return 1; }
+  grep -qF "\"cwd\": \"$NEW/app\"" "$CLAUDE_HOME/sessions/live.json" || { echo "stale record not rewritten"; return 1; }
 }
 
 t_json_dry_run() {
@@ -429,7 +471,7 @@ t_dest_trailing_slash_into() {
 }
 t_dest_no_slash_no_tty_refused() {
   fresh || return 1
-  cmv "$OLD" "$R/dest" > "$LOG" 2>&1; expect_rc $? 1 || return 1
+  notty "$CMV" "$OLD" "$R/dest" > "$LOG" 2>&1; expect_rc $? 1 || return 1
   has "$LOG" "no terminal to confirm. Use a trailing slash ($R/dest/) or -y." || return 1
 }
 t_dest_yes_flag() {
@@ -443,13 +485,13 @@ t_dest_prompt_answers() {
   snap "$WORK/a"
   local a out
   for a in y Y yes; do
-    out=$(pty_answer "$a" "$BASH_BIN" "$CMV" "$OLD" "$R/dest")
+    out=$(pty_answer "$a" "$CMV" "$OLD" "$R/dest")
     echo "$out" | grep -qF "Did you really mean it? [y/N]" || { echo "no prompt"; return 1; }
     echo "$out" | grep -qF "WARNING: $R/dest already exists, so my proj.v1 will be moved INTO it:" || return 1
     echo "$out" | grep -qF "Dry run complete" || { echo "answer $a did not proceed"; echo "$out" | tail -5; return 1; }
   done
   for a in N "" nope; do
-    out=$(pty_answer "$a" "$BASH_BIN" "$CMV" "$OLD" "$R/dest"; echo "rc=$?")
+    out=$(pty_answer "$a" "$CMV" "$OLD" "$R/dest"; echo "rc=$?")
     echo "$out" | grep -qF "Cancelled. Nothing was changed." || { echo "answer '$a' did not cancel"; return 1; }
   done
   # exit code 5 on cancel (script(1) passes the child's status through)
@@ -514,7 +556,7 @@ t_long_and_special_paths() {
 t_labels() {
   fresh || return 1
   mkdir -p "$WORK/fakehc"
-  printf '#!/bin/bash\necho "$*" >> "%s/hc.log"\n' "$WORK" > "$WORK/fakehc/hc"; chmod +x "$WORK/fakehc/hc"
+  printf '#!/bin/sh\necho "$*" >> "%s/hc.log"\n' "$WORK" > "$WORK/fakehc/hc"; chmod +x "$WORK/fakehc/hc"
   : > "$WORK/hc.log"
   HC_TERMINAL_ID=tX PATH="$WORK/fakehc:/usr/bin:/bin:/usr/sbin:/sbin" cmv --apply "$OLD" "$NEW" > "$LOG" 2>&1 || return 1
   for s in "1/8 checks" "2/8 backup" "4/8 moving folder" "5/8 claude state" "8/8 verify" "claude-mv=done"; do
@@ -528,13 +570,105 @@ t_labels() {
   [[ ! -s $WORK/hc.log ]] || { echo "labelled without HC_TERMINAL_ID"; return 1; }
 }
 
-t_runtime_versions() {
-  /bin/bash --version | head -1 | grep -q 'version 3.2' || { skip "/bin/bash is not 3.2"; return; }
-  /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3, 9)' || { skip "/usr/bin/python3 is not 3.9"; return; }
-  [[ $BASH_BIN == /bin/bash ]] || { skip "BASH_BIN overridden to $BASH_BIN"; return; }
-  grep -q '^PY=/usr/bin/python3$' "$CMV" || return 1
+t_binary_smoke() {
+  # a real executable (not a script), version from VERSION, encode works
+  [[ $(head -c 2 "$CMV") != '#!' ]] || { echo "CLAUDE_MV_BIN is a script, not the binary"; return 1; }
+  [[ $(cmv --version) == "claude-mv $(cat "$SRC/VERSION")" ]] || { echo "version mismatch"; return 1; }
+  [[ $(cmv --encode /a/b.c) == -a-b-c ]] || return 1
 }
 
+t_busy_node_claude_code() {
+  fake_node_bin || { skip "no C compiler for a fake 'node' process"; return; }
+  fresh || return 1
+  ( cd "$OLD/app" && exec "$FAKE_NODE" "/opt/lib/node_modules/@anthropic-ai/claude-code/cli.js" ) &
+  local np=$!
+  ( cd "$OLD/app" && exec "$FAKE_NODE" "/srv/some-server.js" ) &      # unrelated node: not busy
+  local op=$!
+  sleep_s 0.4
+  snap "$WORK/a"
+  cmv --apply "$OLD" "$NEW" > "$LOG" 2>&1; local rc=$?
+  kill $np $op 2>/dev/null; wait $np $op 2>/dev/null
+  expect_rc $rc 3 || return 1
+  has "$LOG" "BUSY: claude (node) pid $np has cwd $OLD/app" || return 1
+  hasnt "$LOG" "pid $op " || return 1
+  snap "$WORK/b"; same_tree "$WORK/a" "$WORK/b" || return 1
+}
+
+t_busy_recheck_before_move() {
+  # a session that starts after the first check is caught right before the move
+  fresh || return 1
+  snap "$WORK/a"
+  local pf=$WORK/paused.$RANDOM
+  CLAUDE_MV_PAUSE_AT=before_move CLAUDE_MV_PAUSE_FILE=$pf "$CMV" --apply "$OLD" "$NEW" > "$LOG" 2>&1 &
+  local pid=$!
+  wait_file "$pf" || { echo "never reached before_move"; kill $pid 2>/dev/null; return 1; }
+  sleep 60 &
+  local bp=$!
+  printf '{"pid": %d, "cwd": "%s"}\n' "$bp" "$OLD" > "$CLAUDE_HOME/sessions/late.json"
+  rm -f "$pf"
+  wait $pid; local rc=$?
+  kill $bp 2>/dev/null; wait $bp 2>/dev/null
+  rm -f "$CLAUDE_HOME/sessions/late.json"
+  expect_rc $rc 3 || return 1
+  has "$LOG" "BUSY: claude pid $bp" || return 1
+  has "$LOG" "started inside the folder meanwhile" || return 1
+  snap "$WORK/b"; same_tree "$WORK/a" "$WORK/b" || return 1
+  no_rollback_dirs || return 1
+}
+
+t_backup_name_collisions() {
+  # existing backups (for every stamp the run could pick) -> next free -N,
+  # counting up past 9 without eating the name's own trailing digits
+  fresh || return 1
+  "$PY" - "$R/backups" <<'EOF'
+import os, sys, time
+t = time.time()
+for k in range(-1, 15):
+    s = time.strftime('%Y%m%d-%H%M%S', time.localtime(t + k))
+    for n in [''] + ['-%d' % i for i in range(1, 11)]:
+        open(os.path.join(sys.argv[1], '%s-my proj.v1%s.tar.gz' % (s, n)), 'w').close()
+EOF
+  cmv --json --apply "$OLD" "$NEW" > "$WORK/out.json" 2> "$LOG"; expect_rc $? 0 || return 1
+  "$PY" - "$WORK/out.json" <<'EOF' || return 1
+import json, os, re, sys
+b = json.load(open(sys.argv[1]))['backup']
+assert re.fullmatch(r'\d{8}-\d{6}-my proj\.v1-11\.tar\.gz', os.path.basename(b)), b
+assert os.path.getsize(b) > 0, b
+EOF
+  no_rollback_dirs || return 1
+}
+
+t_herdr_verify() {
+  # if session.json still names the old folder after the rewrite, verify fails and rolls back
+  fresh || return 1
+  snap "$WORK/a"
+  local pf=$WORK/paused.$RANDOM
+  CLAUDE_MV_PAUSE_AT=after_herdr CLAUDE_MV_PAUSE_FILE=$pf "$CMV" --apply "$OLD" "$NEW" > "$LOG" 2>&1 &
+  local pid=$!
+  wait_file "$pf" || { echo "never reached after_herdr"; kill $pid 2>/dev/null; return 1; }
+  "$PY" - "$HERDR_HOME/session.json" "$OLD" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1])); d['workspaces'][0]['panes'].append({'cwd': sys.argv[2] + '/late'})
+json.dump(d, open(sys.argv[1], 'w'), indent=2)
+EOF
+  rm -f "$pf"
+  wait $pid; expect_rc $? 4 || return 1
+  has "$LOG" "session.json: 1 value(s) still reference the old path" || return 1
+  snap "$WORK/b"; same_tree "$WORK/a" "$WORK/b" || return 1
+  no_rollback_dirs || return 1
+}
+
+t_herdr_rewritten_and_verified() {
+  fresh || return 1
+  cmv --json --apply "$OLD" "$NEW" > "$WORK/out.json" 2> "$LOG"; expect_rc $? 0 || return 1
+  "$PY" - "$WORK/out.json" "$HERDR_HOME/session.json" "$OLD" <<'EOF' || return 1
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [r for r in d['rewritten_files'] if r['kind'] == 'herdr'], 'herdr not rewritten'
+assert len(d['herdr']['entries']) == 2, d['herdr']
+assert sys.argv[3] + '"' not in open(sys.argv[2]).read()
+EOF
+}
 # ------------------------------------------------------------------ runner
 ALL=$(declare -F | awk '{print $3}' | grep '^t_')
 for t in $ALL; do
@@ -549,6 +683,6 @@ for t in $ALL; do
     printf 'FAIL  %s\n' "${t#t_}"; echo "$out" | sed 's/^/      /' | tail -25
   fi
 done
-printf '\n%d passed, %d failed, %d skipped  (bash %s, %s)\n' "$PASS" "$FAIL" "$SKIP" \
-  "$("$BASH_BIN" -c 'echo $BASH_VERSION')" "$("$PY" --version 2>&1)"
+printf '\n%d passed, %d failed, %d skipped  (%s; bash %s, %s)\n' "$PASS" "$FAIL" "$SKIP" \
+  "$(uname -s)" "$("$BASH_BIN" -c 'echo $BASH_VERSION')" "$("$PY" --version 2>&1)"
 ((FAIL == 0)) || { echo "failed:$FAILED_NAMES"; exit 1; }
