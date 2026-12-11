@@ -25,6 +25,7 @@ PY=${PY:-$(command -v python3)}
 FX="$HERE/fixture.py"
 BASH_BIN=${BASH_BIN:-$(command -v bash)}
 IS_ROOT=0; [[ $(id -u) == 0 ]] && IS_ROOT=1
+IS_MAC=0; [[ $(uname -s) == Darwin ]] && IS_MAC=1   # Xcode handling is macOS-only
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/claude-mv-tests.XXXXXX")
 WORK=$(cd "$WORK" && pwd -P)
@@ -158,7 +159,12 @@ t_apply_move_full() {
   wt_ok "$NEW/.claude/worktrees/wt1" || return 1
   [[ $(git -C "$NEW" worktree list | wc -l) -eq 2 ]] || return 1
   has "$LOG" "integrity: 21 rewritten file(s), line counts unchanged" || return 1
-  [[ ! -e $NEW/sub/DerivedData ]] || { echo "DerivedData not deleted"; return 1; }
+  if ((IS_MAC)); then
+    [[ ! -e $NEW/sub/DerivedData ]] || { echo "DerivedData not deleted"; return 1; }
+  else
+    [[ -d $NEW/sub/DerivedData/x ]] || { echo "DerivedData deleted on non-macOS"; return 1; }
+    hasnt "$LOG" "DerivedData" || return 1
+  fi
   [[ $(fmode "$CLAUDE_HOME/sessions/dead.json") == 600 ]] || { echo "mode not kept"; return 1; }
   ls "$R/backups"/*.tar.gz >/dev/null || return 1
   no_rollback_dirs || return 1
@@ -362,15 +368,47 @@ t_json_dry_run() {
   fresh || return 1
   cmv --json "$OLD" "$NEW" > "$WORK/out.json" 2> "$LOG"; expect_rc $? 0 || return 1
   has "$LOG" "Dry run complete" || return 1
-  "$PY" - "$WORK/out.json" <<'EOF' || return 1
+  "$PY" - "$WORK/out.json" "$IS_MAC" <<'EOF' || return 1
 import json, sys
 d = json.load(open(sys.argv[1]))
+is_mac = sys.argv[2] == '1'
 assert d['status'] == 'dry-run' and d['exit_code'] == 0 and d['apply'] is False, d['status']
 assert d['mode'] == 'move' and len(d['projects_dirs']) == 3
 f = d['projects_dirs'][0]['files_detail'][0]
 assert f['hits'] > 0 and f['lines_before'] >= 0 and f['lines_after'] is None
 assert len(d['project_files']) == 4 and d['sessions'][0]['action'] == 'rewrite'
-assert d['git_worktrees'] and d['xcode']['derived_data']
+assert d['git_worktrees'] and bool(d['xcode']['derived_data']) == is_mac
+EOF
+}
+
+t_derived_data_not_xcode() {
+  # only DerivedData* dirs that look like Xcode's are deleted, and only on macOS
+  fresh || return 1
+  mkdir -p "$OLD/tools/DerivedDataExport" "$OLD/tools/DerivedData"
+  echo keep > "$OLD/tools/DerivedDataExport/notes.txt"
+  echo keep > "$OLD/tools/DerivedData/report.csv"
+  cmv --json --apply "$OLD" "$NEW" > "$WORK/out.json" 2> "$LOG"; expect_rc $? 0 || return 1
+  [[ -f $NEW/tools/DerivedDataExport/notes.txt ]] || { echo "non-Xcode DerivedDataExport deleted"; return 1; }
+  [[ -f $NEW/tools/DerivedData/report.csv ]] || { echo "non-Xcode DerivedData deleted"; return 1; }
+  if ((IS_MAC)); then
+    has "$LOG" "DerivedData* dirs that are not Xcode DerivedData, left alone: 2" || return 1
+    has "$LOG" "    $NEW/tools/DerivedDataExport" || return 1
+    has "$LOG" "DerivedData dirs to delete after success: 1" || return 1
+    has "$LOG" "  deleted $NEW/sub/DerivedData" || return 1
+    [[ ! -e $NEW/sub/DerivedData ]] || { echo "Xcode DerivedData not deleted"; return 1; }
+  else
+    hasnt "$LOG" "DerivedData" || return 1
+    [[ -d $NEW/sub/DerivedData/ModuleCache.noindex ]] || { echo "DerivedData deleted on non-macOS"; return 1; }
+  fi
+  "$PY" - "$WORK/out.json" "$IS_MAC" "$NEW" <<'EOF' || return 1
+import json, sys
+x = json.load(open(sys.argv[1]))['xcode']
+new = sys.argv[3]
+if sys.argv[2] == '1':
+    assert x['derived_data'] == [new + '/sub/DerivedData'], x
+    assert x['derived_data_skipped'] == [new + '/tools/DerivedData', new + '/tools/DerivedDataExport'], x
+else:
+    assert x['derived_data'] == [] and x['derived_data_skipped'] == [], x
 EOF
 }
 

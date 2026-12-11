@@ -103,7 +103,10 @@ Move a project folder and move Claude Code's per-path state with it:
   - .mcp.json, .claude/settings.json, .claude/settings.local.json in the folder
     and in its git worktrees
   - git worktree links, Herdr pane folders ({hh}/session.json, only
-    while the Herdr server is not running), Xcode DerivedData/LaunchServices
+    while the Herdr server is not running); on macOS: .app bundles are
+    unregistered from LaunchServices and DerivedData* dirs that look like
+    Xcode's (ModuleCache.noindex, Build, Index(.noindex), Logs or info.plist
+    at the top) are deleted after success
 
 Default is a DRY RUN: nothing is changed, the full plan is printed with counts.
 With --apply a backup tar.gz is written first, and if anything fails (or you
@@ -241,6 +244,7 @@ pub struct Run {
     is_git: bool,
     pub apps: Vec<PathBuf>,
     pub derived: Vec<String>,
+    pub derived_other: Vec<String>,
     pub recs: Vec<Rec>,
     pub rollback: Option<journal::RollbackResult>,
 }
@@ -623,8 +627,32 @@ fn git_out(args: &[&std::ffi::OsStr]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Xcode bundles and DerivedData under root (skipping node_modules and .git).
-fn find_xcode(root: &Path, apps: &mut Vec<PathBuf>, derived: &mut Vec<PathBuf>) {
+/// Top-level entries of which at least one is in every Xcode DerivedData dir.
+const XCODE_DERIVED_MARKERS: &[&str] = &[
+    "ModuleCache.noindex",
+    "Build",
+    "Index.noindex",
+    "Index",
+    "Logs",
+    "info.plist",
+];
+
+/// Does this `DerivedData*` dir look like Xcode's (so it is safe to delete)?
+fn is_xcode_derived(p: &Path) -> bool {
+    XCODE_DERIVED_MARKERS
+        .iter()
+        .any(|m| fs::symlink_metadata(p.join(m)).is_ok())
+}
+
+/// Xcode bundles and `DerivedData*` dirs under root (skipping node_modules and
+/// .git). `DerivedData*` dirs go to `derived` if they look like Xcode's, else
+/// to `other`; neither is descended into.
+fn find_xcode(
+    root: &Path,
+    apps: &mut Vec<PathBuf>,
+    derived: &mut Vec<PathBuf>,
+    other: &mut Vec<PathBuf>,
+) {
     let Ok(rd) = fs::read_dir(root) else { return };
     let mut names: Vec<OsString> = rd.flatten().map(|e| e.file_name()).collect();
     names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
@@ -641,11 +669,15 @@ fn find_xcode(root: &Path, apps: &mut Vec<PathBuf>, derived: &mut Vec<PathBuf>) 
             continue;
         }
         if s.starts_with("DerivedData") {
-            derived.push(p);
+            if is_xcode_derived(&p) {
+                derived.push(p);
+            } else {
+                other.push(p);
+            }
         } else if s.ends_with(".app") {
             apps.push(p);
         } else {
-            find_xcode(&p, apps, derived);
+            find_xcode(&p, apps, derived, other);
         }
     }
 }
@@ -684,6 +716,7 @@ fn main() {
         is_git: false,
         apps: Vec::new(),
         derived: Vec::new(),
+        derived_other: Vec::new(),
         recs: Vec::new(),
         rollback: None,
     };
@@ -981,19 +1014,29 @@ fn run(r: &mut Run, paths: Vec<String>, yes: bool) -> ! {
 
     // ---- Xcode
     let mut derived_p = Vec::new();
-    find_xcode(Path::new(&root), &mut r.apps, &mut derived_p);
+    let mut derived_other = Vec::new();
+    find_xcode(
+        Path::new(&root),
+        &mut r.apps,
+        &mut derived_p,
+        &mut derived_other,
+    );
+    if !cfg!(target_os = "macos") {
+        // DerivedData is an Xcode (macOS) thing: never delete or report it elsewhere
+        derived_p.clear();
+        derived_other.clear();
+    }
     let old_slash = format!("{}/", r.old);
-    r.derived = derived_p
-        .iter()
-        .map(|p| {
-            let q = lossy(p);
-            if q.starts_with(&old_slash) {
-                encode::rw(&q, &r.old, &r.new)
-            } else {
-                q
-            }
-        })
-        .collect();
+    let at_new = |p: &PathBuf| {
+        let q = lossy(p);
+        if q.starts_with(&old_slash) {
+            encode::rw(&q, &r.old, &r.new)
+        } else {
+            q
+        }
+    };
+    r.derived = derived_p.iter().map(at_new).collect();
+    r.derived_other = derived_other.iter().map(at_new).collect();
 
     // ---- the plan (Claude state + preflight)
     hdr("Claude state");
@@ -1048,15 +1091,26 @@ fn run(r: &mut Run, paths: Vec<String>, yes: bool) -> ! {
             say(&format!("    {}", lossy(a)));
         }
     }
-    if !r.derived.is_empty() {
+    if !r.derived.is_empty() || !r.derived_other.is_empty() {
         if !show_apps {
             hdr("Xcode");
         }
+    }
+    if !r.derived.is_empty() {
         say(&format!(
             "  DerivedData dirs to delete after success: {}",
             r.derived.len()
         ));
         for d in &r.derived {
+            say(&format!("    {d}"));
+        }
+    }
+    if !r.derived_other.is_empty() {
+        say(&format!(
+            "  DerivedData* dirs that are not Xcode DerivedData, left alone: {}",
+            r.derived_other.len()
+        ));
+        for d in &r.derived_other {
             say(&format!("    {d}"));
         }
     }
@@ -1374,7 +1428,13 @@ fn run(r: &mut Run, paths: Vec<String>, yes: bool) -> ! {
     if !r.derived.is_empty() {
         hdr("Xcode DerivedData");
         for d in &r.derived {
-            if !Path::new(d).is_dir() {
+            if !cfg!(target_os = "macos") || !Path::new(d).is_dir() {
+                continue;
+            }
+            if !is_xcode_derived(Path::new(d)) {
+                say(&format!(
+                    "  {d}: no longer looks like Xcode DerivedData; left alone"
+                ));
                 continue;
             }
             match fs::remove_dir_all(d) {

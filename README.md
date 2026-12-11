@@ -60,7 +60,7 @@ distribution.
 | Project config | `.mcp.json`, `.claude/settings.json`, `.claude/settings.local.json` in the folder and its git worktrees | rewritten, JSON validated |
 | Git worktrees | `.git/worktrees/*`, worktree `.git` files | `git worktree repair` |
 | Herdr panes | `~/.config/herdr/session.json` | rewritten only while the Herdr server is **not** running (it would overwrite the file); otherwise the stale entries are listed |
-| Xcode | `.app` bundles, `DerivedData*` | apps unregistered from LaunchServices; DerivedData deleted after success |
+| Xcode (macOS only) | `.app` bundles, `DerivedData*` | apps unregistered from LaunchServices; a `DerivedData*` dir is deleted after success only if it looks like Xcode's (has `ModuleCache.noindex`, `Build`, `Index.noindex`, `Index`, `Logs` or `info.plist` at its top level); others are listed and left alone. On Linux neither is touched |
 
 Which `projects` dirs belong to the folder is decided from the `cwd` recorded in
 their transcripts, never from the (lossy) dir name alone, so a sibling such as

@@ -113,7 +113,7 @@ pub fn build(r: &Run, code: i32, status: &str, msg: &str) -> Value {
         "project_files": project_files,
         "herdr": herdr,
         "git_worktrees": r.wt,
-        "xcode": {"apps": r.apps.iter().map(|a| lossy(a)).collect::<Vec<_>>(), "derived_data": r.derived},
+        "xcode": {"apps": r.apps.iter().map(|a| lossy(a)).collect::<Vec<_>>(), "derived_data": r.derived, "derived_data_skipped": r.derived_other},
         "rewritten_files": r.recs.iter().map(|x| x.to_json()).collect::<Vec<_>>(),
         "integrity_ok": r.recs.iter().filter(|x| x.check_lines)
             .all(|x| x.lines_before + x.added.unwrap_or(0) == x.lines_after),
