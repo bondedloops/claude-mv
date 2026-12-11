@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Fixture builder/checker for claude-mv tests. Never touches real state.
 
   fixture.py build ROOT                -> creates the fixture, prints OLD
@@ -151,7 +151,8 @@ def build(root):
     os.makedirs(root, exist_ok=True)
     P = paths(root)
     old, sib = P['old'], P['sib']
-    for d in (old + '/app', old + '/sub/DerivedData/x', old + '/Build/Foo.app/Contents',
+    for d in (old + '/app', old + '/sub/DerivedData/x',
+              old + '/sub/DerivedData/ModuleCache.noindex', old + '/Build/Foo.app/Contents',
               old + '/node_modules/x/Bar.app', sib, P['root'] + '/dest', P['root'] + '/backups'):
         os.makedirs(d, exist_ok=True)
     write(old + '/README', b'hi\n')
