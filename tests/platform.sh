@@ -198,7 +198,9 @@ run_target() {
 
   stage=$(mktemp -d "${TMPDIR:-/tmp}/claude-mv-stage.XXXXXX") || return 1
   stage=$(cd "$stage" && pwd -P)
-  cp "$bin" "$stage/claude-mv" && cp -R "$ROOT/tests" "$stage/tests" || { rm -rf "$stage"; return 1; }
+  # tests/run.sh also reads ../VERSION and ../README.md, so stage them next to tests/
+  cp "$bin" "$stage/claude-mv" && cp -R "$ROOT/tests" "$stage/tests" \
+    && cp "$ROOT/VERSION" "$ROOT/README.md" "$stage/" || { rm -rf "$stage"; return 1; }
   chmod -R a+rX "$stage"
   say "== $t ($HOW): running tests/run.sh $* in $image as non-root user"
   # shellcheck disable=SC2046

@@ -4,6 +4,7 @@
 # tests/platform.sh mounts a staging dir at /mnt/src containing:
 #   /mnt/src/claude-mv   the static musl binary, built with --features test-hooks
 #   /mnt/src/tests/      the repo's tests/ directory
+#   /mnt/src/VERSION, /mnt/src/README.md   read by tests/run.sh (--version, exit-code table)
 # The entrypoint copies it into the tester's home (so every file is owned by the
 # non-root test user) and runs tests/run.sh; arguments are passed through as test filters.
 FROM debian:bookworm-slim
