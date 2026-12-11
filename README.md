@@ -1,21 +1,5 @@
 # claude-mv
 
-**ATTENTION:** Current script is Mac-only! It will soon be a Mac/Linux binary. 
-
-Move (or copy) a project folder **and** the Claude Code state that is keyed by
-its path, so `/resume`, memory, per-project settings and history keep working at
-the new location.
-
-```sh
-claude-mv ~/code/proj ~/work/proj            # dry run: prints exactly what would change
-claude-mv --apply ~/code/proj ~/work/proj    # do it (backup first, auto-rollback on failure)
-```
-
-Default is a **dry run** that changes nothing. Nothing happens without `--apply`.
-
-A single static binary written in Rust. It has no runtime dependencies (no bash, python
-or lsof needed).
-
 ## Install
 
 ```sh
@@ -36,9 +20,21 @@ directory is not on your `PATH` it prints the line to add. Options (environment)
 curl -fsSL https://raw.githubusercontent.com/bondedloops/claude-mv/main/install.sh | CLAUDE_MV_VERSION=v0.2.0 sh
 ```
 
-Or download `claude-mv-macos-arm64`, `claude-mv-linux-x86_64` or
-`claude-mv-linux-arm64`, plus `SHA256SUMS`, from the
-[releases page](https://github.com/bondedloops/claude-mv/releases) by hand.
+## Usage
+
+Move (or copy) a project folder **and** the Claude Code state that is keyed by
+its path, so `/resume`, memory, per-project settings and history keep working at
+the new location.
+
+```sh
+claude-mv ~/code/proj ~/work/proj            # dry run: prints exactly what would change
+claude-mv --apply ~/code/proj ~/work/proj    # do it (backup first, auto-rollback on failure)
+```
+
+Default is a **dry run** that changes nothing. Nothing happens without `--apply`.
+
+A single static binary written in Rust. It has no runtime dependencies (no bash, python
+or lsof needed).
 
 ## Supported platforms
 
