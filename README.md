@@ -6,6 +6,14 @@
 curl -fsSL https://raw.githubusercontent.com/bondedloops/claude-mv/main/install.sh | sh
 ```
 
+It installes claude-mv binary under ~/.local/bin. Please add that location in $PATH if you haven't already, with:
+
+```
+export PATH="$PATH:$HOME/.local/bin"
+```
+
+and put it in your shell's profile file such as ~/.zshrc
+
 The installer picks the release asset for your OS and CPU, verifies it against the
 release's `SHA256SUMS`, and installs it to `~/.local/bin/claude-mv` (no sudo). If that
 directory is not on your `PATH` it prints the line to add. Options (environment):
