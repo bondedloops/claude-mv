@@ -1,5 +1,11 @@
 # claude-mv
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/bondedloops/claude-mv/main/install.sh | sh
+```
+
+macOS (Apple Silicon) and Linux (x86_64, arm64). Windows via WSL.
+
 ## Install
 
 ```sh
@@ -246,21 +252,32 @@ When run as root, the tests that rely on file-permission denial are skipped.
 
 ## Releasing
 
-On a macOS Apple Silicon machine with a clean tree, after bumping `VERSION` and the
-version in `Cargo.toml`:
+`make help` lists every make target and variable. To release, on a macOS Apple Silicon
+machine with a clean tree:
 
 ```sh
-make release TAG=v0.2.0            # build + verify; prints the gh command
-make release TAG=v0.2.0 PUBLISH=1  # ... and runs it
+make release                  # next version; asks "Release vX.Y.Z? [y/N]"
+make release BUMP=minor       # bump minor (BUMP=major for major; default is patch)
+make release PUBLISH=1        # ... and run the gh command
 ```
 
-`scripts/release.sh` builds the three release binaries without test hooks
+The version comes from the `VERSION` file. If `v<VERSION>` has not been released yet (no
+local tag, no tag on origin, no GitHub release) that version is offered as it is.
+Otherwise it is bumped (`patch` by default, or `BUMP=minor` / `BUMP=major`). Nothing
+happens unless you answer `y` at the prompt (it reads the terminal, so a shell without
+one is refused); the tree must be clean and the tag must not exist locally or on origin.
+On yes, a bump updates `VERSION`, `Cargo.toml` and `Cargo.lock` and is committed as
+`Release vX.Y.Z`. `TAG=vX.Y.Z` is still accepted but must equal `v<VERSION>`; it never
+bumps.
+
+`scripts/release.sh` then builds the three release binaries without test hooks
 (`cargo build` for macOS, `cargo zigbuild` for Linux) into
 `target/release-assets/<tag>/` as `claude-mv-macos-arm64`, `claude-mv-linux-x86_64`
 and `claude-mv-linux-arm64`, checks that none contains test-hook code and that the macOS
 binary reports the right version, writes and verifies `SHA256SUMS`, runs
-`make check-arch`, and ends by printing the shell-quoted commands to publish by hand
-(`gh release create` with the tag, title, the four files and `--target` the current
-commit, which must be on GitHub). It only runs them with `--publish`. The installer
-always downloads from the latest GitHub release, so publishing is what makes a version
-installable.
+`make check-arch`, and ends by printing the shell-quoted commands to publish by hand:
+first `git push origin <branch>` (the release commit must be on GitHub), then
+`gh release create` with the tag, title, the four files and `--target <branch>`. It only
+runs the gh command with `PUBLISH=1`, and refuses if the branch is not pushed. The
+installer always downloads from the latest GitHub release, so publishing is what makes a
+version installable.
