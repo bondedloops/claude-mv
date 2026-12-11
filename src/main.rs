@@ -682,6 +682,67 @@ fn find_xcode(
     }
 }
 
+/// Point the repo's worktree links at the new location before `git worktree
+/// repair` runs. Left to itself, repair guesses differently across git versions:
+/// git 2.39 re-points the ORIGINAL's worktree at a copy (copy / cross-filesystem
+/// move), and every version claims worktrees outside the folder for a copy.
+/// Only absolute links that name the old location are changed; anything else
+/// (e.g. relative links from worktree.useRelativePaths) is left to git.
+fn fix_worktree_links(r: &Run, new_p: &Path) -> std::io::Result<()> {
+    let Ok(rd) = fs::read_dir(new_p.join(".git/worktrees")) else {
+        return Ok(());
+    };
+    let mut admins: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    admins.sort();
+    for admin in admins {
+        let gd = admin.join("gitdir");
+        if !is_plain_file(&gd) {
+            continue;
+        }
+        let raw = fs::read_to_string(&gd)?;
+        let wt_git = raw.trim_end_matches('\n');
+        if !wt_git.starts_with('/') {
+            continue;
+        }
+        let moved = encode::rw(wt_git, &r.old, &r.new);
+        if r.mode == Mode::Copy && moved == wt_git {
+            // a worktree outside the folder stays with the original repo only;
+            // the copy must not register (and so take over) it
+            fs::remove_dir_all(&admin)?;
+            say(&format!(
+                "  copy: dropped the registration of {} (outside the folder; stays with the original)",
+                dirname(wt_git)
+            ));
+            continue;
+        }
+        if moved != wt_git {
+            atomic_write(&gd, format!("{moved}\n").as_bytes())?;
+        }
+        // the worktree's .git file must point back at this admin dir
+        let wt_file = Path::new(&moved);
+        if !is_plain_file(wt_file) {
+            continue;
+        }
+        let content = fs::read_to_string(wt_file)?;
+        let Some(target) = content
+            .trim_end_matches('\n')
+            .strip_prefix("gitdir: ")
+            .filter(|t| t.starts_with('/'))
+        else {
+            continue;
+        };
+        let want = lossy(&admin);
+        if target != want && encode::rw(target, &r.old, &r.new) == want {
+            atomic_write(wt_file, format!("gitdir: {want}\n").as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
 fn herdr_running() -> bool {
     match std::env::var("CLAUDE_MV_HERDR_RUNNING").as_deref() {
         Ok("1") => true,
@@ -1334,6 +1395,12 @@ fn run(r: &mut Run, paths: Vec<String>, yes: bool) -> ! {
                 }
             }
         }
+        if let Err(e) = fix_worktree_links(r, &new_p) {
+            r.stop(
+                Stop::Fail(e.to_string()),
+                "updating git worktree links failed",
+            );
+        }
         let ok = Command::new("git")
             .arg("-C")
             .arg(&new_p)
@@ -1344,6 +1411,14 @@ fn run(r: &mut Run, paths: Vec<String>, yes: bool) -> ! {
             .unwrap_or(false);
         if !ok {
             r.die("git worktree repair failed");
+        }
+    } else if r.is_git && r.mode == Mode::Copy {
+        // only worktrees outside the folder: drop their registration in the copy
+        if let Err(e) = fix_worktree_links(r, &new_p) {
+            r.stop(
+                Stop::Fail(e.to_string()),
+                "updating git worktree links failed",
+            );
         }
     }
     r.point("after_git", "failed after git");

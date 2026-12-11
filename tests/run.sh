@@ -516,6 +516,40 @@ assert len(h1) == len(h0) + 2, (len(h0), len(h1))
 EOF
 }
 
+# a worktree outside the folder, on branch wt-out
+add_outside_wt() {
+  OUTWT=$R/outside-wt
+  git -C "$OLD" worktree add -q "$OUTWT" -b wt-out 2>/dev/null || { echo "git worktree add failed"; return 1; }
+}
+
+t_worktree_outside_folder_move() {
+  # moving the repo re-links a worktree that lives outside the folder
+  fresh || return 1
+  add_outside_wt || return 1
+  cmv --apply "$OLD" "$NEW" > "$LOG" 2>&1; expect_rc $? 0 || return 1
+  wt_ok "$NEW/.claude/worktrees/wt1" || return 1
+  wt_ok "$OUTWT" || return 1
+  [[ $(git -C "$OUTWT" rev-parse --git-common-dir) == "$NEW/.git" ]] || { echo "outside wt not linked to moved repo"; return 1; }
+  [[ $(git -C "$NEW" worktree list | wc -l) -eq 3 ]] || { git -C "$NEW" worktree list; return 1; }
+}
+
+t_worktree_outside_folder_copy() {
+  # a copy must not take over a worktree outside the folder: it stays with the original
+  fresh || return 1
+  add_outside_wt || return 1
+  cp "$OUTWT/.git" "$WORK/outgit"
+  "$PY" "$FX" tree "$OLD" > "$WORK/fold_a"
+  cmv --copy --apply "$OLD" "$NEW" > "$LOG" 2>&1; expect_rc $? 0 || return 1
+  "$PY" "$FX" tree "$OLD" > "$WORK/fold_b"
+  same_tree "$WORK/fold_a" "$WORK/fold_b" || { echo "original folder changed"; return 1; }
+  cmp -s "$WORK/outgit" "$OUTWT/.git" || { echo "outside wt .git changed: $(cat "$OUTWT/.git")"; return 1; }
+  [[ $(git -C "$OUTWT" rev-parse --git-common-dir) == "$OLD/.git" ]] || { echo "outside wt taken over"; return 1; }
+  [[ $(git -C "$NEW/.claude/worktrees/wt1" rev-parse --git-common-dir) == "$NEW/.git" ]] || { echo "copy wt not linked to copy"; return 1; }
+  git -C "$NEW" worktree list > "$WORK/wl"
+  if grep -qF "$OUTWT" "$WORK/wl"; then echo "copy still registers the outside worktree"; cat "$WORK/wl"; return 1; fi
+  has "$LOG" "copy: dropped the registration of $OUTWT" || return 1
+}
+
 t_copy_rollback() {
   fresh || return 1; snap "$WORK/a"
   CLAUDE_MV_FAIL_AT=verify cmv --copy --apply "$OLD" "$NEW" > "$LOG" 2>&1; expect_rc $? 4 || return 1
