@@ -11,6 +11,44 @@ claude-mv --apply ~/code/proj ~/work/proj    # do it (backup first, auto-rollbac
 
 Default is a **dry run** that changes nothing. Nothing happens without `--apply`.
 
+A single static binary written in Rust. It has no runtime dependencies (no bash, python
+or lsof needed).
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bondedloops/claude-mv/main/install.sh | sh
+```
+
+The installer picks the release asset for your OS and CPU, verifies it against the
+release's `SHA256SUMS`, and installs it to `~/.local/bin/claude-mv` (no sudo). If that
+directory is not on your `PATH` it prints the line to add. Options (environment):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CLAUDE_MV_VERSION` | latest release | release tag to install, e.g. `v0.2.0` |
+| `CLAUDE_MV_INSTALL_DIR` | `$HOME/.local/bin` | install directory |
+| `CLAUDE_MV_DOWNLOAD_URL` | `https://github.com/bondedloops/claude-mv/releases` | base URL of a mirror |
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bondedloops/claude-mv/main/install.sh | CLAUDE_MV_VERSION=v0.2.0 sh
+```
+
+Or download `claude-mv-<target>` and `SHA256SUMS` from the
+[releases page](https://github.com/bondedloops/claude-mv/releases) by hand.
+
+## Supported platforms
+
+| Platform | Release asset |
+|---|---|
+| macOS on Apple Silicon | `claude-mv-aarch64-apple-darwin` |
+| Linux x86_64 (static, musl) | `claude-mv-x86_64-unknown-linux-musl` |
+| Linux aarch64 (static, musl) | `claude-mv-aarch64-unknown-linux-musl` |
+| Windows | via WSL, using the Linux binary |
+
+Intel Macs are not supported. The Linux binaries are statically linked and run on any
+distribution.
+
 ## What it moves
 
 | State | Where | How |
@@ -59,18 +97,26 @@ claude-mv [options] --already-moved [<old>] <new>  folder was moved by hand: fix
 ## Safety
 
 * **Checks before anything changes**: paths, GNU-mv destination rules, no running
-  `claude` process inside the folder, no target projects dir already present (no
+  Claude session inside the folder (see below), no target projects dir already present (no
   merging), no `~/.claude.json` key collision, and a **permission preflight** of every
   file and directory it will read or write (with a suggested `chmod`/`chown` fix).
-* **Backup**: a `tar.gz` of every affected file in `~/.claude-mv-backups/`.
+* **Running sessions**: a Claude Code process (a process named `claude`, or a `node`
+  process running Claude Code) whose working directory is inside the folder, or a live
+  `~/.claude/sessions/*.json` record whose cwd is inside it, blocks the move (exit 3).
+  Processes are read from `/proc` on Linux and the process table on macOS (no `lsof`);
+  a process whose working directory cannot be read produces a warning. The check is
+  repeated right before the folder is moved.
+* **Backup**: a `tar.gz` of every affected file in `~/.claude-mv-backups/`, named
+  `<timestamp>-<folder>.tar.gz` (`-1`, `-2`, ... appended if that name exists).
 * **Automatic rollback**: every change is journaled before it is made (originals are
   kept as hard links or copies). If any step fails, verification fails, or you press
   Ctrl-C / send SIGTERM, everything is restored — folder, projects dirs, every
   rewritten file, `~/.claude.json`, history, sessions, Herdr, worktree links — and it
   exits with code 4. If the rollback itself fails, the journal is kept and manual
   UNDO commands are printed (exit 6).
-* **Verification** after applying: no old path left, JSON still valid, and every
-  rewritten file has the same number of lines as before.
+* **Verification** after applying: no old path left (including the Herdr
+  `session.json` when it was rewritten), JSON still valid, and every rewritten file has
+  the same number of lines as before.
 * Moving to a **different filesystem** copies first and deletes the original only
   after verification succeeded.
 
@@ -98,7 +144,9 @@ real `claude -p` run; `tests/run.sh` includes that observation as a test vector.
 ## Environment
 
 `CLAUDE_HOME`, `CLAUDE_JSON`, `HERDR_HOME`, `CLAUDE_MV_BACKUPS` override the real
-locations (used by the tests).
+locations (used by the tests). `CLAUDE_MV_HERDR_RUNNING`, `CLAUDE_MV_LSREGISTER` and
+`CLAUDE_MV_FORCE_CROSSFS` override detection of the Herdr server, the LaunchServices
+tool and cross-filesystem moves.
 
 ## Limitations
 
@@ -113,12 +161,94 @@ locations (used by the tests).
 * `--copy`: worktrees outside the folder stay attached to the original repo only.
 * No cross-account / cross-machine copying.
 
-## Tests
+## Building from source
+
+Requires a Rust toolchain ([rustup](https://rustup.rs)).
 
 ```sh
-make test     # fixture-based; never touches real state
+make build                       # cargo build --release -> target/release/claude-mv
 ```
 
-Requires macOS `/bin/bash` (3.2 is fine), `/usr/bin/python3` (3.9 is fine), git,
-and `script(1)`; the busy/live-session tests also need a C compiler (skipped otherwise).
-# claude-mv
+Cross-building the Linux binaries from macOS needs `zig` and
+[`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) plus the targets:
+
+```sh
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+cargo install cargo-zigbuild     # and: brew install zig
+```
+
+The code is kept architecture-neutral: only pure-Rust dependencies (no C code), no
+`target_arch` conditionals, and identical dependency trees for both Linux targets.
+`make check-arch` enforces this.
+
+## Testing
+
+`tests/run.sh` is a black-box acceptance suite. It runs the binary named in
+`CLAUDE_MV_BIN` against fixture state built under a temp dir and never touches real
+Claude, Herdr or project state. The binary must be built with `--features test-hooks`
+(failure/pause injection used by the rollback tests; release builds do not contain it).
+The make targets build that binary and run the suite:
+
+| Target | What it does |
+|---|---|
+| `make test` | the host's own platform, run directly on the host |
+| `make test-linux` | Linux for the host's CPU: directly on Linux, in a container on macOS |
+| `make test-macos-silicon` | macOS Apple Silicon (only possible on such a Mac) |
+| `make test-linux-arm` | Linux aarch64 (native, or in a container) |
+| `make test-linux-intel` | Linux x86_64 (native, or in a container) |
+| `make test-all` | `check-arch`, then every target above, then a summary table |
+| `make check-arch` | builds both Linux targets, runs clippy for both, compares their dependency trees, checks there is no `cc` crate and no `target_arch` in `src/`, and that the x86_64 binary is a statically linked x86-64 ELF |
+| `make lint` | `cargo fmt --check`, clippy with `-D warnings` (with and without test hooks), shell syntax checks |
+
+Each Linux target in a container uses the static musl binary (built with
+`cargo zigbuild` when cross-compiling) and an image from `tests/docker/Dockerfile`
+(Debian bookworm with python3, git, procps, util-linux, gcc, tar). The suite runs as
+the non-root user `tester`. On macOS the container runtime is Apple `container`
+(when `container system status` reports it running), else Docker; on Linux it is
+Docker. Set `CONTAINER=container` or `CONTAINER=docker` to force one. A target whose
+CPU differs from the host runs under emulation and is marked `[emulated]`.
+
+A target that cannot run on this host (macOS on Linux, no working container runtime,
+no emulation for the other CPU) is **skipped** with a loud warning and exit code 3;
+`make test-all` reports it as SKIP and does not count it as a failure. It exits
+non-zero only if something that ran failed. Example summary on an Apple Silicon Mac:
+
+```text
+TARGET         RESULT HOW
+check-arch     PASS  -
+macos-silicon  PASS  native
+linux-arm      PASS  container (apple container)
+linux-intel    PASS  container (apple container) [emulated]
+```
+
+`tests/platform.sh detect` shows the host, its native target, the container runtime
+and the tools found; `tests/platform.sh probe <target>` says whether and how a target
+can run. Test filters can be passed through: `sh tests/platform.sh run linux-arm <name>`.
+
+To run the suite on Linux directly you need: python3, git, procps, util-linux
+(`script`), tar, and optionally gcc + libc6-dev (for the fake `claude` process tests):
+
+```sh
+sudo apt install python3 git procps util-linux tar gcc libc6-dev
+```
+
+When run as root, the tests that rely on file-permission denial are skipped.
+
+## Releasing
+
+On a macOS Apple Silicon machine with a clean tree, after bumping `VERSION` and the
+version in `Cargo.toml`:
+
+```sh
+make release TAG=v0.2.0            # build + verify; prints the gh command
+make release TAG=v0.2.0 PUBLISH=1  # ... and runs it
+```
+
+`scripts/release.sh` builds the three release binaries without test hooks
+(`cargo build` for macOS, `cargo zigbuild` for Linux) into
+`target/release-assets/<tag>/claude-mv-<target>`, checks that none contains test-hook
+code and that the macOS binary reports the right version, writes `SHA256SUMS`, runs
+`make check-arch`, and prints the `gh release create` command (tag, title, the four
+files, `--target` the current commit). It only runs it with `--publish`. The installer
+always downloads from the latest GitHub release, so publishing is what makes a version
+installable.
