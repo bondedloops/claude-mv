@@ -1091,10 +1091,8 @@ fn run(r: &mut Run, paths: Vec<String>, yes: bool) -> ! {
             say(&format!("    {}", lossy(a)));
         }
     }
-    if !r.derived.is_empty() || !r.derived_other.is_empty() {
-        if !show_apps {
-            hdr("Xcode");
-        }
+    if !show_apps && !(r.derived.is_empty() && r.derived_other.is_empty()) {
+        hdr("Xcode");
     }
     if !r.derived.is_empty() {
         say(&format!(
