@@ -85,6 +85,7 @@ pub struct SessPlan {
     pub pid: Value,
     pub cwd: String,
     pub live: bool,
+    pub state: procs::RecState,
     pub hits: usize,
     pub rewrite: bool,
 }
@@ -389,12 +390,14 @@ pub fn make_plan(cx: &Ctx) -> Plan {
                 continue;
             }
             let pid = d.get("pid").cloned().unwrap_or(Value::Null);
-            let live = procs::alive(&pid);
+            let state = procs::session_state(&pid);
+            let live = state.live();
             sessions.push(SessPlan {
                 path: f.clone(),
                 pid,
                 cwd: c.to_string(),
                 live,
+                state,
                 hits: rx.count(&raw),
                 rewrite: !live,
             });
@@ -695,10 +698,13 @@ pub fn print_plan(cx: &Ctx, p: &Plan) {
                 "    {}  pid {}  {}",
                 b,
                 pid_str(&s.pid),
-                if s.live {
-                    "LIVE: left alone"
-                } else {
-                    "dead: rewrite"
+                match s.state {
+                    procs::RecState::Live => "LIVE: left alone",
+                    procs::RecState::LiveUnverified =>
+                        "LIVE (running, cannot check that it is Claude): left alone",
+                    procs::RecState::Dead => "dead: rewrite",
+                    procs::RecState::NotClaude =>
+                        "stale (pid now belongs to a non-Claude process): rewrite",
                 }
             ));
         }

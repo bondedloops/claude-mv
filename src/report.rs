@@ -59,7 +59,7 @@ pub fn build(r: &Run, code: i32, status: &str, msg: &str) -> Value {
             p.sessions
                 .iter()
                 .map(|s| {
-                    json!({"path": lossy(&s.path), "pid": s.pid, "cwd": s.cwd, "live": s.live, "hits": s.hits,
+                    json!({"path": lossy(&s.path), "pid": s.pid, "cwd": s.cwd, "live": s.live, "state": s.state.as_str(), "hits": s.hits,
                            "action": if s.rewrite { "rewrite" } else { "skip-live" }})
                 })
                 .collect()

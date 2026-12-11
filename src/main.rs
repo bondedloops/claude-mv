@@ -98,7 +98,8 @@ Move a project folder and move Claude Code's per-path state with it:
     *.meta.json, memory) for the folder and all its subfolders/worktrees
   - \"projects\" keys in {cj}
   - \"project\" paths in {ch}/history.jsonl
-  - stale {ch}/sessions/*.json records (only if their process is dead)
+  - stale {ch}/sessions/*.json records (only if their pid is no longer
+    a running Claude process)
   - .mcp.json, .claude/settings.json, .claude/settings.local.json in the folder
     and in its git worktrees
   - git worktree links, Herdr pane folders ({hh}/session.json, only
@@ -110,8 +111,9 @@ press Ctrl-C) every change is rolled back automatically.
 
 --apply refuses while a Claude session runs inside the folder: a `claude`
 process (or `node` running Claude Code) whose working directory is inside it,
-or a live {ch}/sessions/*.json record for it. Checked again right
-before the folder is moved.
+or a {ch}/sessions/*.json record for it whose pid is a running Claude
+process (a pid that exists but cannot be inspected also counts). Checked
+again right before the folder is moved.
 
 Destination (like GNU mv):
   {PROG} ~/code/proj ~/work/proj2   new does not exist: rename -> ~/work/proj2

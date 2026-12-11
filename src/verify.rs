@@ -112,7 +112,7 @@ pub fn verify(cx: &Ctx, p: &Plan, recs: &[Rec]) -> Vec<String> {
         if s.rewrite
             && s.path.exists()
             && fs::read(&s.path).map(|b| rx.is_match(&b)).unwrap_or(false)
-            && !procs::alive(&s.pid)
+            && !procs::session_live(&s.pid)
         {
             bad.push(format!("{} still mentions old path", lossy(&s.path)));
         }

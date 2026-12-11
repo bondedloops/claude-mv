@@ -323,7 +323,7 @@ pub fn apply_state(cx: &Ctx, p: &Plan, jr: &mut Journal, recs: &mut Vec<Rec>) ->
         if !s.rewrite || !s.path.exists() {
             continue;
         }
-        if procs::alive(&s.pid) {
+        if procs::session_live(&s.pid) {
             say(&format!(
                 "  {}: process came alive meanwhile; left alone",
                 lossy(&s.path)

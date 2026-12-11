@@ -256,19 +256,70 @@ pub fn herdr_running(procs: &[Proc]) -> bool {
     })
 }
 
-/// kill(pid, 0): alive, or exists but owned by someone else (EPERM).
-pub fn alive(pid: &Value) -> bool {
-    let Some(pid) = pid.as_i64() else {
-        return false;
+fn valid_pid(pid: &Value) -> Option<libc::pid_t> {
+    let pid = pid.as_i64()?;
+    (pid > 0 && pid <= i32::MAX as i64).then_some(pid as libc::pid_t)
+}
+
+/// State of the process named by a `sessions/*.json` record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecState {
+    /// The pid is running and is a Claude process (same rule as the process scan).
+    Live,
+    /// The pid exists but its name/command line cannot be read (other user,
+    /// EPERM, zombie): counted as live to be safe.
+    LiveUnverified,
+    /// No such process.
+    Dead,
+    /// The pid is running but is not Claude (the pid was reused): the record is stale.
+    NotClaude,
+}
+
+impl RecState {
+    pub fn live(self) -> bool {
+        matches!(self, RecState::Live | RecState::LiveUnverified)
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecState::Live => "live",
+            RecState::LiveUnverified => "live-unverified",
+            RecState::Dead => "dead",
+            RecState::NotClaude => "not-claude",
+        }
+    }
+}
+
+/// Is the process of a session record a running Claude session?
+pub fn session_state(pid: &Value) -> RecState {
+    let Some(pid) = valid_pid(pid) else {
+        return RecState::Dead;
     };
-    if pid <= 0 || pid > i32::MAX as i64 {
-        return false;
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+            RecState::LiveUnverified
+        } else {
+            RecState::Dead
+        };
     }
-    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if r == 0 {
-        return true;
+    let mut p = Proc {
+        pid,
+        names: os::names(pid),
+        argv: None,
+    };
+    if claude_kind(&mut p).is_some() {
+        return RecState::Live;
     }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    // The name alone cannot rule Claude out (a versioned install runs as e.g.
+    // `2.1.341`, only argv[0] says `claude`), so without argv we cannot tell.
+    if p.argv.as_ref().is_none_or(|a| a.is_empty()) {
+        return RecState::LiveUnverified;
+    }
+    RecState::NotClaude
+}
+
+/// Shorthand: the record's session counts as running.
+pub fn session_live(pid: &Value) -> bool {
+    session_state(pid).live()
 }
 
 pub struct Busy {
@@ -335,7 +386,11 @@ pub fn scan_busy(roots: &[&str], claude_home: &Path) -> (Vec<Busy>, Vec<String>)
             continue;
         };
         let pid = d.get("pid").cloned().unwrap_or(Value::Null);
-        if !inside(c) || !alive(&pid) {
+        if !inside(c) {
+            continue;
+        }
+        let state = session_state(&pid);
+        if !state.live() {
             continue;
         }
         let pidn = pid.as_i64().unwrap_or(0);
@@ -350,10 +405,17 @@ pub fn scan_busy(roots: &[&str], claude_home: &Path) -> (Vec<Busy>, Vec<String>)
             pid: pidn.to_string(),
             cwd: c.to_string(),
             source: format!("session-record:{}", lossy(&f)),
-            line: format!(
-                "  BUSY: claude pid {pidn} has cwd {c} (live session record sessions/{fname}; \
-                 if that pid is not Claude, delete the stale record)"
-            ),
+            line: if state == RecState::Live {
+                format!(
+                    "  BUSY: claude pid {pidn} has cwd {c} (live session record sessions/{fname})"
+                )
+            } else {
+                format!(
+                    "  BUSY: claude pid {pidn} has cwd {c} (live session record sessions/{fname}; \
+                     pid {pidn} is running but cannot be inspected; if it is not Claude, \
+                     delete the stale record)"
+                )
+            },
         });
     }
     (busy, warns)
@@ -410,6 +472,9 @@ mod tests {
             fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
         );
         assert!(argv(me).is_some_and(|a| !a.is_empty()));
-        assert!(alive(&Value::from(me)));
+        // the test binary is not Claude: a record naming it is stale
+        assert_eq!(session_state(&Value::from(me)), RecState::NotClaude);
+        assert_eq!(session_state(&Value::Null), RecState::Dead);
+        assert_eq!(session_state(&Value::from(-5)), RecState::Dead);
     }
 }

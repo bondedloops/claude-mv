@@ -56,7 +56,7 @@ distribution.
 | Transcripts, subagents, tool results, `*.meta.json`, memory | `~/.claude/projects/<encoded-path>/` for the folder **and every subfolder/worktree** | dir renamed to the new encoding, old path rewritten inside every file |
 | Per-project settings | `"projects"` keys in `~/.claude.json` | keys moved (other content preserved) |
 | Prompt history | `~/.claude/history.jsonl` | old path rewritten |
-| Session records | `~/.claude/sessions/*.json` | rewritten **only if the process is dead**; live ones are left alone |
+| Session records | `~/.claude/sessions/*.json` | rewritten **only if the session is over** (its pid is gone, or now belongs to a non-Claude process); live ones are left alone |
 | Project config | `.mcp.json`, `.claude/settings.json`, `.claude/settings.local.json` in the folder and its git worktrees | rewritten, JSON validated |
 | Git worktrees | `.git/worktrees/*`, worktree `.git` files | `git worktree repair` |
 | Herdr panes | `~/.config/herdr/session.json` | rewritten only while the Herdr server is **not** running (it would overwrite the file); otherwise the stale entries are listed |
@@ -103,6 +103,9 @@ claude-mv [options] --already-moved [<old>] <new>  folder was moved by hand: fix
 * **Running sessions**: a Claude Code process (a process named `claude`, or a `node`
   process running Claude Code) whose working directory is inside the folder, or a live
   `~/.claude/sessions/*.json` record whose cwd is inside it, blocks the move (exit 3).
+  A record is live when its pid is a running Claude process by the same rule; a pid
+  that exists but cannot be inspected (another user's process) is counted as live, a
+  pid reused by some other program is not.
   Processes are read from `/proc` on Linux and the process table on macOS (no `lsof`);
   a process whose working directory cannot be read produces a warning. The check is
   repeated right before the folder is moved.

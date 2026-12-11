@@ -311,11 +311,14 @@ t_busy_sessions() {
 
 t_sessions_live_vs_dead() {
   # a live session record under the folder means a session is open: refuse;
-  # once its process is gone the (now stale) record is rewritten
+  # once its process is gone the (now stale) record is rewritten.
+  # The Claude process runs outside the folder, so only its record can catch it.
+  fake_claude_bin || { skip "no C compiler for a fake 'claude' process"; return; }
   fresh || return 1
-  sleep 60 &
+  ( cd "$WORK" && exec "$FAKE_CLAUDE" ) &
   local bp=$!
   printf '{"pid": %d, "cwd": "%s/app", "note": "%s"}\n' "$bp" "$OLD" "$OLD" > "$CLAUDE_HOME/sessions/live.json"
+  sleep_s 0.3
   snap "$WORK/a"
   cmv "$OLD" "$NEW" > "$LOG.dry" 2>&1; local rc1=$?
   cmv --apply "$OLD" "$NEW" > "$LOG" 2>&1; local rc2=$?
@@ -323,13 +326,36 @@ t_sessions_live_vs_dead() {
   kill $bp 2>/dev/null; wait $bp 2>/dev/null
   expect_rc $rc1 0 || return 1
   has "$LOG.dry" "live.json  pid $bp  LIVE: left alone" || return 1
-  has "$LOG.dry" "BUSY: claude pid $bp has cwd $OLD/app (live session record sessions/live.json" || return 1
+  has "$LOG.dry" "BUSY: claude pid $bp has cwd $OLD/app (live session record sessions/live.json)" || return 1
   expect_rc $rc2 3 || return 1
   same_tree "$WORK/a" "$WORK/b" || return 1
   cmv --apply "$OLD" "$NEW" > "$LOG" 2>&1; expect_rc $? 0 || return 1
   has "$LOG" "live.json  pid $bp  dead: rewrite" || return 1
   grep -qF "\"cwd\": \"$NEW/app\"" "$CLAUDE_HOME/sessions/dead.json" || { echo "dead record not rewritten"; return 1; }
   grep -qF "\"cwd\": \"$NEW/app\"" "$CLAUDE_HOME/sessions/live.json" || { echo "stale record not rewritten"; return 1; }
+}
+
+t_sessions_pid_reused_not_claude() {
+  # a record whose pid is alive but is not a Claude process (pid reused) is stale:
+  # not busy, and rewritten like a dead one
+  fresh || return 1
+  ( cd "$WORK" && exec sleep 60 ) &
+  local bp=$!
+  printf '{"pid": %d, "cwd": "%s/app"}\n' "$bp" "$OLD" > "$CLAUDE_HOME/sessions/reused.json"
+  sleep_s 0.3
+  cmv --json --apply "$OLD" "$NEW" > "$WORK/out.json" 2> "$LOG"; local rc=$?
+  kill $bp 2>/dev/null; wait $bp 2>/dev/null
+  expect_rc $rc 0 || return 1
+  has "$LOG" "reused.json  pid $bp  stale (pid now belongs to a non-Claude process): rewrite" || return 1
+  hasnt "$LOG" "BUSY:" || return 1
+  grep -qF "\"cwd\": \"$NEW/app\"" "$CLAUDE_HOME/sessions/reused.json" || { echo "stale record not rewritten"; return 1; }
+  "$PY" - "$WORK/out.json" <<'EOF' || return 1
+import json, sys
+d = json.load(open(sys.argv[1]))
+s = [x for x in d['sessions'] if x['path'].endswith('reused.json')]
+assert len(s) == 1, s
+assert s[0]['state'] == 'not-claude' and s[0]['live'] is False and s[0]['action'] == 'rewrite', s[0]
+EOF
 }
 
 t_json_dry_run() {
@@ -596,15 +622,17 @@ t_busy_node_claude_code() {
 
 t_busy_recheck_before_move() {
   # a session that starts after the first check is caught right before the move
+  fake_claude_bin || { skip "no C compiler for a fake 'claude' process"; return; }
   fresh || return 1
   snap "$WORK/a"
   local pf=$WORK/paused.$RANDOM
   CLAUDE_MV_PAUSE_AT=before_move CLAUDE_MV_PAUSE_FILE=$pf "$CMV" --apply "$OLD" "$NEW" > "$LOG" 2>&1 &
   local pid=$!
   wait_file "$pf" || { echo "never reached before_move"; kill $pid 2>/dev/null; return 1; }
-  sleep 60 &
+  ( cd "$WORK" && exec "$FAKE_CLAUDE" ) &   # outside the folder: only its record says it is busy
   local bp=$!
   printf '{"pid": %d, "cwd": "%s"}\n' "$bp" "$OLD" > "$CLAUDE_HOME/sessions/late.json"
+  sleep_s 0.2
   rm -f "$pf"
   wait $pid; local rc=$?
   kill $bp 2>/dev/null; wait $bp 2>/dev/null
