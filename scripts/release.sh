@@ -7,8 +7,10 @@
 #   aarch64-apple-darwin          cargo build
 #   x86_64-unknown-linux-musl     cargo zigbuild
 #   aarch64-unknown-linux-musl    cargo zigbuild
-# into target/release-assets/<tag>/claude-mv-<triple>, writes SHA256SUMS, runs
-# `make check-arch`, then prints the `gh release create` command. Only --publish runs it.
+# into target/release-assets/<tag>/ as the release assets
+#   claude-mv-macos-arm64  claude-mv-linux-x86_64  claude-mv-linux-arm64
+# writes SHA256SUMS, runs `make check-arch`, then prints the shell-quoted commands to
+# publish by hand (`gh release create ...`). Only --publish runs them.
 set -eu
 
 REPO=bondedloops/claude-mv
@@ -18,6 +20,26 @@ cd "$ROOT"
 
 die() { printf 'release: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
+# release asset name for a cargo target triple
+asset() {
+  case $1 in
+    aarch64-apple-darwin)       echo claude-mv-macos-arm64 ;;
+    x86_64-unknown-linux-musl)  echo claude-mv-linux-x86_64 ;;
+    aarch64-unknown-linux-musl) echo claude-mv-linux-arm64 ;;
+    *) die "no asset name for $1" ;;
+  esac
+}
+# print the arguments as one shell-quoted command line (safe to copy-paste)
+quote_cmd() {
+  line=""
+  for a in "$@"; do
+    case $a in
+      *[!A-Za-z0-9_./:=@%+,-]*|"") a="'$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'" ;;
+    esac
+    line="$line${line:+ }$a"
+  done
+  printf '%s\n' "$line"
+}
 
 TAG=${1:-}
 PUBLISH=0
@@ -53,18 +75,19 @@ for t in $TRIPLES; do
     aarch64-apple-darwin) cargo build --release --locked --target "$t" ;;
     *)                    cargo zigbuild --release --locked --target "$t" ;;
   esac
-  cp "target/$t/release/claude-mv" "$OUT/claude-mv-$t"
+  cp "target/$t/release/claude-mv" "$OUT/$(asset "$t")"
 done
 
 step "verify assets"
 for t in $TRIPLES; do
-  f=$OUT/claude-mv-$t
-  printf '%s: %s\n' "claude-mv-$t" "$(file -b "$f")"
+  a=$(asset "$t")
+  f=$OUT/$a
+  printf '%s (%s): %s\n' "$a" "$t" "$(file -b "$f")"
   if LC_ALL=C grep -a -q 'CLAUDE_MV_FAIL_AT\|CLAUDE_MV_PAUSE_AT\|CLAUDE_MV_FAIL_ROLLBACK' "$f"; then
-    die "claude-mv-$t contains test-hook strings; release builds must not enable feature test-hooks"
+    die "$a contains test-hook strings; release builds must not enable feature test-hooks"
   fi
 done
-v=$("$OUT/claude-mv-aarch64-apple-darwin" --version)
+v=$("$OUT/$(asset aarch64-apple-darwin)" --version)
 case $v in *"$VERSION"*) printf 'darwin binary --version: %s\n' "$v" ;;
   *) die "darwin binary reports '$v', expected version $VERSION" ;; esac
 
@@ -76,16 +99,23 @@ step "make check-arch"
 make check-arch
 
 # ---------------------------------------------------------------- publish
+(cd "$OUT" && shasum -a 256 -c SHA256SUMS >/dev/null) || die "SHA256SUMS does not verify"
+
 set -- gh release create "$TAG" --repo "$REPO" --target "$SHA" --title "claude-mv $TAG" --generate-notes \
-  "$OUT/claude-mv-aarch64-apple-darwin" "$OUT/claude-mv-x86_64-unknown-linux-musl" \
-  "$OUT/claude-mv-aarch64-unknown-linux-musl" "$OUT/SHA256SUMS"
-step "release command"
-echo "$*"
+  "$OUT/claude-mv-macos-arm64" "$OUT/claude-mv-linux-x86_64" "$OUT/claude-mv-linux-arm64" "$OUT/SHA256SUMS"
 
 if [ $PUBLISH -eq 1 ]; then
   command -v gh >/dev/null 2>&1 || die "'gh' not found"
   step "publishing"
   "$@"
-else
-  printf '\nnot published (pass --publish, or make release TAG=%s PUBLISH=1)\n' "$TAG"
+  exit 0
 fi
+
+step "to publish by hand"
+cat <<EOF
+Not published. Commit $SHA must be on GitHub first (gh creates tag $TAG on it).
+Then run:
+
+  (cd $(quote_cmd "$OUT") && shasum -a 256 -c SHA256SUMS)
+  $(quote_cmd "$@")
+EOF

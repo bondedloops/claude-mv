@@ -34,16 +34,17 @@ directory is not on your `PATH` it prints the line to add. Options (environment)
 curl -fsSL https://raw.githubusercontent.com/bondedloops/claude-mv/main/install.sh | CLAUDE_MV_VERSION=v0.2.0 sh
 ```
 
-Or download `claude-mv-<target>` and `SHA256SUMS` from the
+Or download `claude-mv-macos-arm64`, `claude-mv-linux-x86_64` or
+`claude-mv-linux-arm64`, plus `SHA256SUMS`, from the
 [releases page](https://github.com/bondedloops/claude-mv/releases) by hand.
 
 ## Supported platforms
 
 | Platform | Release asset |
 |---|---|
-| macOS on Apple Silicon | `claude-mv-aarch64-apple-darwin` |
-| Linux x86_64 (static, musl) | `claude-mv-x86_64-unknown-linux-musl` |
-| Linux aarch64 (static, musl) | `claude-mv-aarch64-unknown-linux-musl` |
+| macOS on Apple Silicon | `claude-mv-macos-arm64` |
+| Linux x86_64 (static, musl) | `claude-mv-linux-x86_64` |
+| Linux aarch64 (static, musl) | `claude-mv-linux-arm64` |
 | Windows | via WSL, using the Linux binary |
 
 Intel Macs are not supported. The Linux binaries are statically linked and run on any
@@ -249,9 +250,11 @@ make release TAG=v0.2.0 PUBLISH=1  # ... and runs it
 
 `scripts/release.sh` builds the three release binaries without test hooks
 (`cargo build` for macOS, `cargo zigbuild` for Linux) into
-`target/release-assets/<tag>/claude-mv-<target>`, checks that none contains test-hook
-code and that the macOS binary reports the right version, writes `SHA256SUMS`, runs
-`make check-arch`, and prints the `gh release create` command (tag, title, the four
-files, `--target` the current commit). It only runs it with `--publish`. The installer
+`target/release-assets/<tag>/` as `claude-mv-macos-arm64`, `claude-mv-linux-x86_64`
+and `claude-mv-linux-arm64`, checks that none contains test-hook code and that the macOS
+binary reports the right version, writes and verifies `SHA256SUMS`, runs
+`make check-arch`, and ends by printing the shell-quoted commands to publish by hand
+(`gh release create` with the tag, title, the four files and `--target` the current
+commit, which must be on GitHub). It only runs them with `--publish`. The installer
 always downloads from the latest GitHub release, so publishing is what makes a version
 installable.

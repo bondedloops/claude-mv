@@ -33,13 +33,13 @@ main() {
         arch=arm64
       fi
       case $arch in
-        arm64|aarch64) triple=aarch64-apple-darwin ;;
+        arm64|aarch64) asset=claude-mv-macos-arm64 ;;
         *) err "Intel Macs are not supported; claude-mv ships for Apple Silicon (arm64) only." ;;
       esac ;;
     Linux)
       case $arch in
-        x86_64|amd64)  triple=x86_64-unknown-linux-musl ;;
-        aarch64|arm64) triple=aarch64-unknown-linux-musl ;;
+        x86_64|amd64)  asset=claude-mv-linux-x86_64 ;;
+        aarch64|arm64) asset=claude-mv-linux-arm64 ;;
         *) err "unsupported Linux architecture '$arch'; supported: x86_64, aarch64." ;;
       esac ;;
     MINGW*|MSYS*|CYGWIN*|Windows_NT)
@@ -47,7 +47,6 @@ main() {
     *)
       err "unsupported OS '$os'; supported: macOS (Apple Silicon), Linux (x86_64, aarch64), Windows via WSL." ;;
   esac
-  asset=claude-mv-$triple
 
   # ---------------------------------------------------------------- tools
   if command -v curl >/dev/null 2>&1; then
