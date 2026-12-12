@@ -136,7 +136,12 @@ pub fn rewrite(
 }
 
 fn cp_tree(src: &Path, dst: &Path) -> Result<(), Stop> {
-    let st = Command::new("cp").arg("-pPR").arg(src).arg(dst).status()?;
+    // Journal::created already reserved dst. Copy the contents, including dotfiles.
+    let st = Command::new("cp")
+        .arg("-pPR")
+        .arg(src.join("."))
+        .arg(dst)
+        .status()?;
     if st.success() {
         Ok(())
     } else {

@@ -233,6 +233,26 @@ t_rollback_with_symlink() {
 }
 t_rollback_crossfs() { rollback_at verify CLAUDE_MV_FORCE_CROSSFS=1; }
 
+t_copy_competing_destination() {
+  fresh || return 1
+  local pf=$WORK/paused.$RANDOM pid rc
+  # Let the copy pass preflight, then have another writer claim its destination.
+  CLAUDE_MV_PAUSE_AT=before_move CLAUDE_MV_PAUSE_FILE=$pf CLAUDE_MV_FAIL_AT=after_move \
+    spawn_group "$CMV" --apply --copy "$OLD" "$NEW" > "$LOG" 2>&1
+  pid=$SPAWNED
+  if ! wait_file "$pf" || ! mkdir "$NEW" ||
+     ! printf 'competing writer\n' > "$NEW/keep.txt" || ! snap "$WORK/a"; then
+    kill -KILL -- -"$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    return 1
+  fi
+  rm -f "$pf"
+  wait "$pid"; rc=$?
+  expect_rc "$rc" 4 || return 1
+  snap "$WORK/b" && same_tree "$WORK/a" "$WORK/b" || return 1
+  no_rollback_dirs
+}
+
 signal_at() {  # pausepoint signal expected-rc
   fresh || return 1
   snap "$WORK/a"
