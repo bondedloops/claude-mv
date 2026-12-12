@@ -1249,7 +1249,6 @@ fn run(r: &mut Run, paths: Vec<String>, yes: bool) -> ! {
         say("  nothing to back up");
     } else {
         if let Err(e) = backup::write(&backup, &list) {
-            let _ = fs::remove_file(&backup);
             r.die(&format!("backup failed; nothing changed ({e})"));
         }
         if let Err(e) = backup::check(&backup) {

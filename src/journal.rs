@@ -2,10 +2,11 @@
 //! backup) plus hard-link snapshots of replaced files, and the rollback that
 //! replays it backwards.
 
-use crate::util::{copy2, lexists, lossy};
+use crate::util::{copy2, lossy};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,6 +14,7 @@ pub struct Journal {
     snaps: PathBuf,
     file: fs::File,
     n: u64,
+    last_move: Option<(PathBuf, PathBuf)>,
 }
 
 impl Journal {
@@ -23,10 +25,16 @@ impl Journal {
             .create(true)
             .append(true)
             .open(dir.join("journal.jsonl"))?;
-        Ok(Journal { snaps, file, n: 0 })
+        Ok(Journal {
+            snaps,
+            file,
+            n: 0,
+            last_move: None,
+        })
     }
 
     fn add(&mut self, e: Value) -> io::Result<()> {
+        self.last_move = None;
         let mut line = serde_json::to_vec(&e).map_err(io::Error::other)?;
         line.push(b'\n');
         self.file.write_all(&line)?;
@@ -35,11 +43,31 @@ impl Journal {
     }
 
     pub fn rename(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
-        self.add(json!({"op": "rename", "src": lossy(src), "dst": lossy(dst)}))
+        self.add(json!({"op": "rename", "src": lossy(src), "dst": lossy(dst)}))?;
+        self.last_move = Some((src.to_owned(), dst.to_owned()));
+        Ok(())
     }
 
     pub fn created(&mut self, path: &Path) -> io::Result<()> {
-        self.add(json!({"op": "created", "path": lossy(path)}))
+        // The optional compatibility symlink follows a move at its old path.
+        if let Some((src, dst)) = self.last_move.take() {
+            if src == path {
+                if exists(path)? {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                return self.add(json!({"op":"created","path":lossy(path),"target":lossy(&dst)}));
+            }
+        }
+        // Reserve exclusively before recording anything rollback could delete.
+        fs::create_dir(path)?;
+        let result = (|| {
+            let m = fs::symlink_metadata(path)?;
+            self.add(json!({"op":"created","path":lossy(path),"dev":m.dev(),"ino":m.ino()}))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir(path);
+        }
+        result
     }
 
     /// Keep the original of a file before it is replaced. `link` only for
@@ -49,12 +77,13 @@ impl Journal {
         let s = self
             .snaps
             .join(format!("{}-{:06}", std::process::id(), self.n));
-        let mut done = false;
-        if link && fs::hard_link(path, &s).is_ok() {
-            done = true;
-        }
-        if !done {
-            copy2(path, &s)?;
+        if !link || fs::hard_link(path, &s).is_err() {
+            // A failed copy must never be replayed or overwrite an older snapshot.
+            fs::File::create_new(&s)?;
+            if let Err(err) = copy2(path, &s) {
+                let _ = fs::remove_file(&s);
+                return Err(err);
+            }
         }
         self.add(json!({"op": "snap", "path": lossy(path), "snap": lossy(&s)}))
     }
@@ -74,13 +103,51 @@ impl RollbackResult {
     }
 }
 
-fn remove_any(p: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(p)?;
-    if m.file_type().is_dir() {
-        fs::remove_dir_all(p)
-    } else {
-        fs::remove_file(p)
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
+}
+
+fn valid_entry(e: &Value) -> bool {
+    let path = |k: &str| {
+        e[k].as_str()
+            .is_some_and(|v| !v.is_empty() && !v.contains('\0'))
+    };
+    match e["op"].as_str() {
+        Some("rename") => path("src") && path("dst"),
+        Some("snap") => path("path") && path("snap"),
+        Some("created") => {
+            let identity = e.get("dev").is_some() || e.get("ino").is_some();
+            path("path")
+                && if identity {
+                    e["dev"].is_u64() && e["ino"].is_u64() && e.get("target").is_none()
+                } else {
+                    e.get("target").is_none() || path("target")
+                }
+        }
+        _ => false,
+    }
+}
+
+fn restore(snap: &Path, path: &Path) -> io::Result<()> {
+    if fs::rename(snap, path).is_ok() {
+        // POSIX rename is a no-op if both names still point at the original inode.
+        if snap != path && exists(snap)? {
+            fs::remove_file(snap)?;
+        }
+        return Ok(());
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(".claude-mv-restore-{}", std::process::id()));
+    fs::File::create_new(&tmp)?;
+    if let Err(err) = copy2(snap, &tmp).and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::remove_file(snap)
 }
 
 /// Replay the journal in `dir` backwards.
@@ -89,13 +156,31 @@ pub fn rollback(dir: &Path) -> RollbackResult {
         actions: Vec::new(),
         failed: Vec::new(),
     };
-    let text = fs::read(dir.join("journal.jsonl")).unwrap_or_default();
-    let entries: Vec<Value> = text
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()))
-        .filter_map(|l| serde_json::from_slice(l).ok())
-        .collect();
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    let journal = dir.join("journal.jsonl");
+    let text = match fs::read(&journal) {
+        Ok(text) => text,
+        Err(err) => {
+            res.failed.push(format!("{}: {err}", journal.display()));
+            return res;
+        }
+    };
+    let mut entries = Vec::new();
+    for (i, line) in text.split(|&b| b == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<Value>(line) {
+            Ok(entry) if valid_entry(&entry) => entries.push(entry),
+            _ => {
+                res.failed.push(format!(
+                    "{}:{}: invalid journal entry",
+                    journal.display(),
+                    i + 1
+                ));
+                return res;
+            }
+        }
+    }
     for e in entries.iter().rev() {
         let op = e.get("op").and_then(|v| v.as_str()).unwrap_or("");
         let s = |k: &str| PathBuf::from(e.get(k).and_then(|v| v.as_str()).unwrap_or(""));
@@ -103,26 +188,17 @@ pub fn rollback(dir: &Path) -> RollbackResult {
             match op {
                 "snap" => {
                     let (path, snap) = (s("path"), s("snap"));
-                    if let Some(d) = path.parent() {
-                        if !dirs.iter().any(|x| x == d) {
-                            dirs.push(d.to_path_buf());
-                        }
-                    }
-                    if lexists(&snap) {
-                        if fs::rename(&snap, &path).is_err() {
-                            let mut tmp = path.clone().into_os_string();
-                            tmp.push(".claude-mv-restore");
-                            let tmp = PathBuf::from(tmp);
-                            copy2(&snap, &tmp)?;
-                            fs::rename(&tmp, &path)?;
-                            fs::remove_file(&snap)?;
-                        }
+                    if exists(&snap)? {
+                        restore(&snap, &path)?;
                         res.actions.push(format!("restored {}", lossy(&path)));
                     }
                 }
                 "rename" => {
                     let (src, dst) = (s("src"), s("dst"));
-                    if lexists(&dst) && !lexists(&src) {
+                    if exists(&dst)? {
+                        if exists(&src)? {
+                            return Err(io::Error::other("original path occupied"));
+                        }
                         if fs::rename(&dst, &src).is_err() {
                             let st = Command::new("mv").arg("--").arg(&dst).arg(&src).status()?;
                             if !st.success() {
@@ -135,8 +211,23 @@ pub fn rollback(dir: &Path) -> RollbackResult {
                 }
                 "created" => {
                     let path = s("path");
-                    if lexists(&path) {
-                        remove_any(&path)?;
+                    if exists(&path)? {
+                        let m = fs::symlink_metadata(&path)?;
+                        if let Some(dev) = e["dev"].as_u64() {
+                            if !m.is_dir() || m.dev() != dev || Some(m.ino()) != e["ino"].as_u64() {
+                                return Err(io::Error::other("copy destination replaced"));
+                            }
+                        } else if let Some(target) = e["target"].as_str() {
+                            if fs::read_link(&path)? != Path::new(target) {
+                                return Err(io::Error::other("symlink replaced"));
+                            }
+                        }
+                        // Older journals only recorded the path.
+                        if m.is_dir() {
+                            fs::remove_dir_all(&path)?;
+                        } else {
+                            fs::remove_file(&path)?;
+                        }
                         res.actions.push(format!("removed {}", lossy(&path)));
                     }
                 }
@@ -146,18 +237,8 @@ pub fn rollback(dir: &Path) -> RollbackResult {
         })();
         if let Err(err) = r {
             res.failed.push(format!("{op} {e}: {err}"));
-        }
-    }
-    // leftovers of interrupted atomic writes
-    for d in dirs {
-        if let Ok(rd) = fs::read_dir(&d) {
-            for ent in rd.flatten() {
-                let n = ent.file_name();
-                let n = n.to_string_lossy();
-                if n.starts_with(".claude-mv.") && n.ends_with(".tmp") {
-                    let _ = fs::remove_file(ent.path());
-                }
-            }
+            // Earlier renames may move the failed snapshot's destination.
+            break;
         }
     }
     res

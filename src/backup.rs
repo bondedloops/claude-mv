@@ -43,7 +43,19 @@ fn rel(p: &Path) -> PathBuf {
 }
 
 pub fn write(backup: &Path, paths: &[PathBuf]) -> io::Result<()> {
-    let f = fs::File::create(backup)?;
+    // Another process may have claimed the name since backup_name ran.
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(backup)?;
+    let result = write_archive(f, paths);
+    if result.is_err() {
+        let _ = fs::remove_file(backup);
+    }
+    result
+}
+
+fn write_archive(f: fs::File, paths: &[PathBuf]) -> io::Result<()> {
     let enc = GzEncoder::new(f, Compression::default());
     let mut b = tar::Builder::new(enc);
     b.follow_symlinks(false);
