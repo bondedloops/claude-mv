@@ -1,10 +1,8 @@
 # claude-mv
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/bondedloops/claude-mv/main/install.sh | sh
-```
+Cleanly and safely move/rename a coding project folder, without breaking or losing Claude context.
 
-macOS (Apple Silicon) and Linux (x86_64, arm64). Windows via WSL.
+Available: macOS (Apple Silicon) and Linux (x86_64, arm64). Windows is supported only via WSL.
 
 ## Install
 
