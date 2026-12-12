@@ -6,6 +6,11 @@ Requires a Rust toolchain ([rustup](https://rustup.rs)).
 make build                       # cargo build --release -> target/release/claude-mv
 ```
 
+`make build`, `tests/platform.sh` and `scripts/release.sh` load `scripts/build-env.sh`.
+It remaps the repository, Cargo and home folders with `--remap-path-prefix`, so the
+binaries contain no build-machine paths. `make check-arch` and the release script stop
+if a binary contains such a path (see `docs/architecture.md`, ADR-003).
+
 Cross-building the Linux binaries from macOS needs `zig` and
 [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) plus the targets:
 

@@ -9,8 +9,8 @@ PLATFORM := sh tests/platform.sh
 .PHONY: build test test-linux test-macos-silicon test-linux-arm test-linux-intel \
         test-all check-arch lint release help
 
-build: ## build the release binary (cargo build --release)
-	cargo build --release
+build: ## build the release binary (cargo build --release, no build-machine paths)
+	ROOT="$(CURDIR)" && . scripts/build-env.sh && cargo build --release
 
 test: ## run the suite on the host's own platform
 	$(PLATFORM) run native

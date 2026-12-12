@@ -75,8 +75,8 @@ mod tests {
     #[test]
     fn short_paths() {
         assert_eq!(
-            projname("/Users/irakli/code/_quick"),
-            "-Users-irakli-code--quick"
+            projname("/Users/alice/code/_quick"),
+            "-Users-alice-code--quick"
         );
         assert_eq!(projname("/tmp/a b@c+d.e"), "-tmp-a-b-c-d-e");
         assert_eq!(enc("/x/é"), "-x--");

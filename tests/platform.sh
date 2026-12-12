@@ -14,6 +14,7 @@
 # Env: CONTAINER=container|docker forces a container runtime.
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd) || exit 1
+. "$ROOT/scripts/build-env.sh"
 TARGETS="macos-silicon linux-arm linux-intel"
 LINUX_TRIPLES="x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
 ALL_TRIPLES="aarch64-apple-darwin $LINUX_TRIPLES"
@@ -273,6 +274,7 @@ cmd_check_arch() {
       *ELF\ 64-bit*"$want"*static*linked*|*ELF\ 64-bit*"$want"*static-pie\ linked*) ok "$tr: $desc" ;;
       *) bad "$tr binary is not a statically linked $want ELF: $desc" ;;
     esac
+    if no_local_paths "$f"; then ok "$tr: no build-machine paths"; else bad "$tr binary contains build-machine paths"; fi
   done
   rm -rf "$tmp"
 

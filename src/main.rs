@@ -81,18 +81,44 @@ impl Env {
     }
 }
 
-fn usage(e: &Env) -> String {
-    let (ch, cj, hh, bk) = (
-        lossy(&e.claude_home),
-        lossy(&e.claude_json),
-        lossy(&e.herdr_home),
-        lossy(&e.backups),
-    );
+const ABOUT: &str = "Cleanly and safely move/rename a coding project folder, \
+without breaking or losing Claude context.";
+
+fn synopsis() -> String {
     format!(
         "Usage: {PROG} [options] <old-folder> <new-folder>
        {PROG} [options] --copy <folder> <new-folder>
        {PROG} [options] --already-moved [<old-folder>] <new-folder>
+"
+    )
+}
 
+/// A path for the help text: below $HOME it is shown as `~/<rest>`.
+fn tilde(p: &Path) -> String {
+    let s = lossy(p);
+    let h = std::env::var("HOME").unwrap_or_default();
+    let h = h.trim_end_matches('/');
+    if h.is_empty() {
+        return s;
+    }
+    match s.strip_prefix(h) {
+        Some("") => "~".to_string(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => s,
+    }
+}
+
+fn usage(e: &Env) -> String {
+    let (ch, cj, hh, bk) = (
+        tilde(&e.claude_home),
+        tilde(&e.claude_json),
+        tilde(&e.herdr_home),
+        tilde(&e.backups),
+    );
+    format!(
+        "{PROG}: {ABOUT}
+
+{}
 Move a project folder and move Claude Code's per-path state with it:
   - {ch}/projects/<encoded-path>/ (transcripts, subagents, tool-results,
     *.meta.json, memory) for the folder and all its subfolders/worktrees
@@ -160,7 +186,8 @@ Environment overrides (defaults shown):
   CLAUDE_MV_HERDR_RUNNING=0|1   force Herdr-server detection (testing)
   CLAUDE_MV_LSREGISTER=<path>   lsregister binary to use (macOS)
   CLAUDE_MV_FORCE_CROSSFS=1     treat the destination as another filesystem
-"
+",
+        synopsis()
     )
 }
 
@@ -520,6 +547,13 @@ fn parse_args(env: &Env) -> Args {
         paths: Vec::new(),
     };
     let mut encode: Option<String> = None;
+    if std::env::args_os().len() <= 1 {
+        eprint!(
+            "{PROG}: {ABOUT}\n\n{}\nRun '{PROG} --help' for details.\n",
+            synopsis()
+        );
+        std::process::exit(E_ERR);
+    }
     let mut it = std::env::args_os().skip(1);
     while let Some(arg) = it.next() {
         let s = arg.to_string_lossy().into_owned();

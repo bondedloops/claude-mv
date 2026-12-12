@@ -16,7 +16,8 @@
 #   aarch64-unknown-linux-musl    cargo zigbuild
 # into target/release-assets/<tag>/ as the release assets
 #   claude-mv-macos-arm64  claude-mv-linux-x86_64  claude-mv-linux-arm64
-# writes SHA256SUMS, runs `make check-arch`, then prints the shell-quoted commands to
+# with the path remapping of scripts/build-env.sh, refuses assets that contain build-machine
+# paths, writes SHA256SUMS, runs `make check-arch`, then prints the shell-quoted commands to
 # publish by hand (push the branch, then `gh release create ...`). Only --publish runs
 # the gh command (it refuses unless the branch is already pushed).
 set -eu
@@ -25,6 +26,7 @@ REPO=bondedloops/claude-mv
 TRIPLES="aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+. "$ROOT/scripts/build-env.sh"
 
 die() { printf 'release: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
@@ -157,6 +159,7 @@ for t in $TRIPLES; do
   if LC_ALL=C grep -a -q 'CLAUDE_MV_FAIL_AT\|CLAUDE_MV_PAUSE_AT\|CLAUDE_MV_FAIL_ROLLBACK' "$f"; then
     die "$a contains test-hook strings; release builds must not enable feature test-hooks"
   fi
+  no_local_paths "$f" || die "$a contains build-machine paths; build it with scripts/build-env.sh loaded"
 done
 v=$("$OUT/$(asset aarch64-apple-darwin)" --version)
 case $v in *"$VERSION"*) printf 'darwin binary --version: %s\n' "$v" ;;

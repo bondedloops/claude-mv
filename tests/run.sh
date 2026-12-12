@@ -120,15 +120,27 @@ t_help_version_exitcodes() {
 }
 
 t_usage_errors() {
-  cmv > /dev/null 2>&1; expect_rc $? 1 || return 1
+  local out
+  out=$(cmv 2>&1 >/dev/null); expect_rc $? 1 || return 1
+  [[ $out == *"Cleanly and safely move/rename a coding project folder"* ]] || { echo "no description: $out"; return 1; }
+  [[ $out == *"Usage: claude-mv"* && $out == *"--help"* ]] || { echo "no usage: $out"; return 1; }
   cmv --bogus a b > /dev/null 2>&1; expect_rc $? 1 || return 1
   cmv --copy --already-moved a b > /dev/null 2>&1; expect_rc $? 1 || return 1
   cmv --copy --symlink a b > /dev/null 2>&1; expect_rc $? 1 || return 1
   cmv onlyone > /dev/null 2>&1; expect_rc $? 1 || return 1
 }
 
+t_help_paths() {
+  local out
+  out=$(HOME=$WORK/home CLAUDE_HOME="$WORK/home/.claude" CLAUDE_JSON=/elsewhere/c.json cmv --help) || return 1
+  [[ $(printf '%s\n' "$out" | head -n 1) == *"Cleanly and safely move/rename"* ]] || { echo "first line"; return 1; }
+  [[ $out == *"CLAUDE_HOME=~/.claude"$'\n'* ]] || { echo "CLAUDE_HOME not shown as ~"; return 1; }
+  [[ $out == *"CLAUDE_JSON=/elsewhere/c.json"$'\n'* ]] || { echo "outside path changed"; return 1; }
+  [[ $out != *"$WORK/home"* ]] || { echo "expanded home path in help"; return 1; }
+}
+
 t_encoding_rule() {
-  [[ $(cmv --encode /Users/irakli/code/_quick) == -Users-irakli-code--quick ]] || return 1
+  [[ $(cmv --encode /Users/alice/code/_quick) == -Users-alice-code--quick ]] || return 1
   [[ $(cmv --encode "/tmp/a b@c+d.e") == -tmp-a-b-c-d-e ]] || return 1
   # real observation from Claude Code 2.1.341 (long path => 200 chars + '-' + hash)
   local x y z p
