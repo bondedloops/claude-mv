@@ -1,6 +1,6 @@
 [package]
 name = "claude-mv"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 publish = false
 description = "Move a project folder and carry Claude Code's per-path state with it"
